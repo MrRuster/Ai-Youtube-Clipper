@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::models::{format_hms, AudioPeak, ClipCandidate, Segment};
+use crate::models::{format_hms, AudioPeak, ClipCandidate, Segment, Word};
 
 const INITIAL_MIN_CLIP_SECS: f64 = 18.0;
 const INITIAL_MAX_CLIP_SECS: f64 = 65.0;
@@ -178,7 +178,7 @@ fn count_segment_cutscene_cues(text: &str) -> usize {
     cue_count + count_phrase_hits(text, GAME_CHARACTER_PHRASES)
 }
 
-fn has_speaker_brain_tags(segments: &[Segment]) -> bool {
+fn has_speaker_diarization_tags(segments: &[Segment]) -> bool {
     segments.iter().any(|s| s.is_streamer.is_some())
 }
 
@@ -237,6 +237,402 @@ struct RankedCandidate {
     script_signal: f32,
     max_peak: f32,
     clip: ClipCandidate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenLang {
+    Hindi,
+    English,
+    Neutral,
+}
+
+const STRONG_HINGLISH_FILTER_MARKERS: &[&str] = &[
+    "bhaai", "bhoat", "bhoati", "bhoada", "phik", "dhek", "dekhane", "leker", "tuk",
+    "jaunga", "lunga", "dega", "lega", "milega", "chalega", "jayega", "aayega",
+    "chahiye", "sakta", "sakti", "sakte", "rahega", "honi", "hone", "karni", "karne",
+    "wala", "wali", "wale", "kisko", "kiska", "kiski", "kiske", "jisko", "jiska",
+    "kyunki", "isliye", "matlab", "accha", "acha", "acchi", "acche", "theek", "thik",
+    "bahut", "bohot", "zyada", "jyada", "thoda", "thodi", "thode", "saath", "lekar",
+    "bhai", "bhaiya", "bhaiyo", "yaar", "arre", "arey", "dosto", "doston",
+    "mein", "hoon", "nahi", "nahin", "haan", "hain", "hai", "tha", "thi",
+    "kya", "kyu", "kyun", "kyon", "kaise", "kaisa", "kaisi", "kaun", "kab", "kahan", "kaha",
+    "yahan", "wahan", "jahan", "idhar", "udhar", "toh", "bhi", "abhi", "kabhi", "sabhi",
+    "aur", "lekin", "magar", "agar", "phir", "tabhi", "achanak", "pehle", "baad",
+    "dekho", "dekh", "suno", "ruko", "socho", "samjho", "samajh", "batao", "btao", "bolo",
+    "chalo", "karo", "karna", "karte", "karta", "karti", "kiya", "diya", "liya",
+    "aaya", "aayi", "aaye", "gaya", "gayi", "gaye", "raha", "rahi", "rahe",
+    "hoga", "hogi", "honge", "hota", "hoti", "hote", "hua", "hui", "hue",
+    "lagta", "lagti", "laga", "lagi", "lage", "mera", "meri", "mere", "tera", "teri", "tere",
+    "apna", "apni", "apne", "uska", "uski", "uske", "iska", "iski", "iske", "unka", "inka",
+    "hum", "humein", "tum", "tumhein", "aap", "aapko", "yeh", "woh", "ye", "wo",
+    "ko", "ka", "ke", "ki", "se", "pe", "par", "ne", "jab", "tab", "sirf", "bas",
+    "kuch", "koi", "sab", "bilkul", "ekdam", "jaldi", "zaroor", "shayad", "poora", "poori",
+    "aisa", "waisa", "jaisa", "yahi", "wahi", "kitna", "kitni", "kitne",
+    "bhaago", "maaro", "bachao", "khatam", "pagal", "mast", "bawal", "kamaal",
+    "khatarnak", "zabardast", "maza", "mazaa", "maze", "galti", "tarika", "wajah",
+    "kaaran", "fayda", "nuksan", "niyam", "samasya", "cheez", "baat", "kaam", "aaj", "kal", "ab",
+    "tak", "duniya", "banda", "bande", "bhaiyon", "yaaron", "samajhna", "dekhna", "sunna",
+];
+
+const STRONG_ENGLISH_FILTER_WORDS: &[&str] = &[
+    "i", "i'm", "im", "i'll", "ill", "i've", "ive", "i'd", "id",
+    "you", "you're", "you'll", "you've", "you'd", "he", "he's", "she", "she's",
+    "it", "it's", "we", "we're", "we'll", "they", "they're", "they'll",
+    "my", "your", "his", "her", "its", "our", "their",
+    "the", "is", "are", "was", "were", "am", "be", "been", "being",
+    "have", "has", "had", "do", "does", "did",
+    "will", "would", "could", "should", "shall", "can", "may", "might", "must",
+    "don't", "didn't", "doesn't", "won't", "wouldn't", "couldn't", "shouldn't", "can't",
+    "let's", "that's", "there's", "what's", "who's", "where's", "isn't", "aren't", "wasn't", "weren't",
+    "this", "that", "these", "those", "what", "which", "who", "whom", "whose", "where", "when", "why", "how",
+    "not", "yes", "and", "or", "but", "if", "because", "while", "until", "although", "though",
+    "with", "without", "from", "into", "onto", "about", "after", "before", "between", "through", "during",
+    "again", "just", "very", "really", "gonna", "wanna", "gotta",
+    "prefer", "want", "need", "know", "think", "feel", "believe", "remember",
+    "going", "coming", "doing", "saying", "getting", "making", "taking", "seeing",
+    "running", "shooting", "reloading", "walking", "got", "went", "came", "saw", "made", "took", "gave", "told", "said",
+    "watch", "look", "listen", "stop", "kill", "killed", "dead", "die", "enemy", "enemies",
+    "hostiles", "detected", "mission", "objective", "reactor", "corridor", "checkpoint",
+    "proceeding", "commander", "backup", "reload", "weapon", "shield", "health", "damage",
+    "please", "thank", "thanks", "sorry", "hello", "hey", "welcome", "sure",
+    "behind", "here", "there", "now", "then", "always", "never", "every", "everyone",
+    "somebody", "nobody", "nothing", "something", "everything", "anything", "anymore", "anyway",
+    "actually", "literally", "honestly", "seriously", "probably", "definitely", "maybe",
+    "already", "still", "also", "even", "both", "each", "other", "another",
+    "more", "most", "some", "any", "all", "many", "much", "few", "own", "same", "such", "than",
+    "away", "different", "important", "possible", "available", "ready",
+    "hold", "move", "stay", "keep", "leave", "open", "close", "turn", "call", "try", "ask",
+    "help", "find", "tell", "work", "live", "mean", "put", "bring", "happen", "write", "read",
+    "learn", "change", "understand", "follow", "create", "speak", "allow", "spend", "grow",
+    "win", "lose", "love", "hate", "like", "give", "make", "see", "hear", "come", "take",
+    "guys", "dude", "parameters", "require", "holding", "northern", "southern", "extraction", "bravo",
+    "copy", "stand", "zone", "squad", "over", "under", "across", "around", "against",
+];
+
+fn normalize_filter_token(raw: &str) -> String {
+    raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && !is_devanagari_char(c))
+        .to_ascii_lowercase()
+}
+
+fn classify_word_lang(raw: &str) -> TokenLang {
+    if raw.chars().any(is_devanagari_char) {
+        return TokenLang::Hindi;
+    }
+    let clean = normalize_filter_token(raw);
+    if clean.is_empty() || clean.chars().all(|c| c.is_ascii_digit()) {
+        return TokenLang::Neutral;
+    }
+    if STRONG_HINGLISH_FILTER_MARKERS.contains(&clean.as_str()) {
+        return TokenLang::Hindi;
+    }
+    if STRONG_ENGLISH_FILTER_WORDS.contains(&clean.as_str()) {
+        return TokenLang::English;
+    }
+    TokenLang::Neutral
+}
+
+fn token_ends_sentence(raw: &str) -> bool {
+    let t = raw.trim_end_matches(&['"', '\'', ')', ']'][..]);
+    t.ends_with('.') || t.ends_with('?') || t.ends_with('!') || t.ends_with('।')
+}
+
+/// Breaks mixed-language tokens into contiguous language spans so a single timestamped segment
+/// containing e.g. both Hinglish mic speech and English game dialogue splits cleanly by timestamp.
+fn assign_smoothed_token_langs(tokens: &[String], target_lang: TokenLang) -> Vec<TokenLang> {
+    let n = tokens.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let raw: Vec<TokenLang> = tokens.iter().map(|t| classify_word_lang(t)).collect();
+    let mut resolved = raw.clone();
+
+    let other_lang = match target_lang {
+        TokenLang::Hindi => TokenLang::English,
+        TokenLang::English => TokenLang::Hindi,
+        TokenLang::Neutral => TokenLang::Neutral,
+    };
+
+    if other_lang != TokenLang::Neutral {
+        let mut i = 0;
+        while i < n {
+            if raw[i] == other_lang && !tokens[i].chars().any(is_devanagari_char) {
+                let start = i;
+                while i < n && raw[i] == other_lang {
+                    i += 1;
+                }
+                let run_len = i - start;
+                let prev_target = start > 0
+                    && raw[..start]
+                        .iter()
+                        .rev()
+                        .find(|&&l| l != TokenLang::Neutral)
+                        == Some(&target_lang);
+                let next_target = i < n
+                    && raw[i..].iter().find(|&&l| l != TokenLang::Neutral) == Some(&target_lang);
+                let prev_break = start == 0 || token_ends_sentence(&tokens[start - 1]);
+                let next_break = i >= n || token_ends_sentence(&tokens[i - 1]);
+                if run_len == 1 && (prev_target || next_target) && !(prev_break && next_break) {
+                    for slot in &mut resolved[start..i] {
+                        *slot = TokenLang::Neutral;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    // Fill contiguous Neutral spans inside each sentence clause without crossing sentence boundaries.
+    // When a neutral bridge (e.g. a name like "neon man") sits directly between an English span and a
+    // Hindi/Hinglish span, attach it to `target_lang` so names/loanwords aren't dropped with the other language.
+    let mut i = 0;
+    while i < n {
+        if resolved[i] != TokenLang::Neutral {
+            i += 1;
+            continue;
+        }
+        let span_start = i;
+        while i < n && resolved[i] == TokenLang::Neutral {
+            let ended = token_ends_sentence(&tokens[i]);
+            i += 1;
+            if ended {
+                break;
+            }
+        }
+        let span_end = i;
+
+        let left_lang = if span_start > 0 && !token_ends_sentence(&tokens[span_start - 1]) {
+            (0..span_start)
+                .rev()
+                .take_while(|&idx| idx == span_start - 1 || !token_ends_sentence(&tokens[idx]))
+                .map(|idx| resolved[idx])
+                .find(|&l| l != TokenLang::Neutral)
+        } else {
+            None
+        };
+
+        let right_lang = if span_end < n && !token_ends_sentence(&tokens[span_end - 1]) {
+            (span_end..n)
+                .take_while(|&idx| idx == span_end || !token_ends_sentence(&tokens[idx - 1]))
+                .map(|idx| resolved[idx])
+                .find(|&l| l != TokenLang::Neutral)
+        } else {
+            None
+        };
+
+        let fill = match (left_lang, right_lang) {
+            (Some(l), Some(r)) if l == r => l,
+            (Some(l), Some(r)) => {
+                if l == target_lang || r == target_lang {
+                    target_lang
+                } else {
+                    l
+                }
+            }
+            (Some(l), None) => l,
+            (None, Some(r)) => r,
+            (None, None) => TokenLang::Neutral,
+        };
+
+        for slot in &mut resolved[span_start..span_end] {
+            *slot = fill;
+        }
+    }
+
+    resolved
+}
+
+/// Splits mixed-language segments into sub-segments at language boundaries using word timestamps
+/// (or proportional interpolation when word timestamps are absent) and removes segments in other languages.
+pub fn split_and_filter_segments_by_language(
+    segments: &[Segment],
+    language_mode: &str,
+    ignore_other_language: bool,
+) -> Vec<Segment> {
+    if !ignore_other_language {
+        return segments.to_vec();
+    }
+
+    let mode = language_mode.trim().to_ascii_lowercase();
+    let target_lang = match mode.as_str() {
+        "hi" | "hindi" | "hinglish" => TokenLang::Hindi,
+        _ => TokenLang::English,
+    };
+    let require_devanagari = mode == "hi" || mode == "hindi";
+
+    let mut out: Vec<Segment> = Vec::new();
+    let mut next_id = 1usize;
+
+    for seg in segments {
+        let (tokens, word_items): (Vec<String>, Vec<Word>) = if !seg.words.is_empty() {
+            let mut toks = Vec::with_capacity(seg.words.len());
+            let mut items = Vec::with_capacity(seg.words.len());
+            for w in &seg.words {
+                let trimmed = w.word.trim();
+                if !trimmed.is_empty() {
+                    toks.push(trimmed.to_string());
+                    items.push(w.clone());
+                }
+            }
+            (toks, items)
+        } else {
+            let toks: Vec<String> = seg.text.split_whitespace().map(|s| s.to_string()).collect();
+            let count = toks.len().max(1) as f64;
+            let dur = (seg.end - seg.start).max(0.1);
+            let items: Vec<Word> = toks
+                .iter()
+                .enumerate()
+                .map(|(idx, t)| {
+                    let ws = seg.start + (idx as f64 / count) * dur;
+                    let we = seg.start + ((idx + 1) as f64 / count) * dur;
+                    Word {
+                        word: format!(" {}", t),
+                        start: ws,
+                        end: we,
+                        start_formatted: Some(format_hms(ws)),
+                        end_formatted: Some(format_hms(we)),
+                        probability: None,
+                    }
+                })
+                .collect();
+            (toks, items)
+        };
+
+        if tokens.is_empty() {
+            continue;
+        }
+
+        let langs = assign_smoothed_token_langs(&tokens, target_lang);
+        let n = tokens.len();
+
+        let mut i = 0;
+        while i < n {
+            let cur_lang = langs[i];
+            let span_start = i;
+            while i < n && langs[i] == cur_lang {
+                i += 1;
+            }
+            let span_end = i;
+
+            let keep = if cur_lang == target_lang {
+                if require_devanagari {
+                    tokens[span_start..span_end]
+                        .iter()
+                        .any(|t| t.chars().any(is_devanagari_char))
+                } else {
+                    true
+                }
+            } else if cur_lang == TokenLang::Neutral {
+                !require_devanagari && target_lang == TokenLang::English
+            } else {
+                false
+            };
+
+            if !keep {
+                continue;
+            }
+
+            let joined_text = tokens[span_start..span_end].join(" ").trim().to_string();
+            if joined_text.is_empty() {
+                continue;
+            }
+
+            let sub_start = word_items[span_start].start.max(seg.start);
+            let sub_end = word_items[span_end - 1].end.max(sub_start);
+            let sub_words = if !seg.words.is_empty() {
+                word_items[span_start..span_end].to_vec()
+            } else {
+                Vec::new()
+            };
+
+            out.push(Segment {
+                id: next_id,
+                start: sub_start,
+                end: sub_end,
+                start_formatted: format_hms(sub_start),
+                end_formatted: format_hms(sub_end),
+                text: joined_text,
+                words: sub_words,
+                is_streamer: seg.is_streamer,
+                streamer_score: seg.streamer_score,
+            });
+            next_id += 1;
+        }
+    }
+
+    out
+}
+
+/// Filters an already-generated list of clips against language-filtered segments so toggling
+/// `Ignore Other Language` on an existing session genuinely drops clips dominated by the other
+/// language instead of refilling back up to the heuristic cap with leftover windows.
+pub fn filter_existing_clips_by_language(
+    existing_clips: &[ClipCandidate],
+    raw_segments: &[Segment],
+    filtered_segments: &[Segment],
+) -> Vec<ClipCandidate> {
+    let word_count_in_range = |segs: &[Segment], start: f64, end: f64| -> usize {
+        segs.iter()
+            .filter(|s| s.end > start && s.start < end)
+            .map(|s| s.text.split_whitespace().count())
+            .sum()
+    };
+
+    existing_clips
+        .iter()
+        .filter_map(|clip| {
+            let orig_words = word_count_in_range(raw_segments, clip.start_sec, clip.end_sec);
+            let kept_segs: Vec<&Segment> = filtered_segments
+                .iter()
+                .filter(|s| s.end > clip.start_sec && s.start < clip.end_sec)
+                .collect();
+            let kept_words: usize = kept_segs
+                .iter()
+                .map(|s| s.text.split_whitespace().count())
+                .sum();
+
+            if kept_words < 5 {
+                return None;
+            }
+            if orig_words > 0 && (kept_words as f64 / orig_words as f64) < 0.35 {
+                return None;
+            }
+
+            let mut updated = clip.clone();
+            let new_preview = kept_segs
+                .iter()
+                .map(|s| s.text.trim())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !new_preview.is_empty() {
+                let preview_trimmed: String = new_preview.chars().take(240).collect();
+                updated.preview_text = preview_trimmed;
+                // Update title if original title words were mostly dropped by the filter
+                let title_tokens: Vec<&str> = clip
+                    .title
+                    .split_whitespace()
+                    .filter(|w| w.len() >= 3)
+                    .collect();
+                if !title_tokens.is_empty() {
+                    let preview_lower = new_preview.to_lowercase();
+                    let surviving = title_tokens
+                        .iter()
+                        .filter(|w| preview_lower.contains(&w.to_lowercase()))
+                        .count();
+                    if surviving * 2 < title_tokens.len() {
+                        let first_line = kept_segs[0].text.trim();
+                        let short_title: String = first_line.chars().take(72).collect();
+                        if !short_title.is_empty() {
+                            updated.title = short_title;
+                        }
+                    }
+                }
+            }
+            Some(updated)
+        })
+        .collect()
 }
 
 /// Extracts script-analyzed clip candidates across the full transcript, combining
@@ -380,7 +776,7 @@ fn collect_ranked_candidates(
     existing_clips: &[ClipCandidate],
 ) -> Vec<RankedCandidate> {
     let hindi_dominant = is_hindi_hinglish_dominant(segments);
-    let speaker_tagged = has_speaker_brain_tags(segments);
+    let speaker_tagged = has_speaker_diarization_tags(segments);
 
     if media_end <= max_dur && existing_clips.is_empty() && !exhaustive_mode {
         if let Some(cand) = evaluate_window(
@@ -509,7 +905,7 @@ fn evaluate_window(
     let end_sec = raw_window_segs.last()?.end.min(media_end).max(start_sec + 1.0);
     let duration_sec = (end_sec - start_sec).max(1.0);
 
-    // Strictly exclude non-streamer (is_streamer == false) segments & cutscenes when voiceprint brain ran
+    // Strictly exclude non-streamer (is_streamer == false) segments & cutscenes when speaker diarizer ran
     let window_segs: Vec<&Segment> = if speaker_tagged {
         if is_non_streamer_segment(raw_window_segs.first()?)
             || is_non_streamer_segment(raw_window_segs.last()?)
@@ -811,6 +1207,8 @@ fn evaluate_window(
             duration_sec: d_round,
             preview_text,
             hook_tags,
+            ai_score: None,
+            ai_reason: None,
         },
     })
 }
@@ -825,7 +1223,7 @@ fn build_whole_or_chunk_fallback(
     if segments.is_empty() {
         return Vec::new();
     }
-    if let Some(whole) = evaluate_window(segments, 0, segments.len() - 1, peaks, media_end, existing_clips, false, has_speaker_brain_tags(segments)) {
+    if let Some(whole) = evaluate_window(segments, 0, segments.len() - 1, peaks, media_end, existing_clips, false, has_speaker_diarization_tags(segments)) {
         if !overlaps_any(&whole.clip, existing_clips, 0.5) {
             return vec![whole.clip];
         }
@@ -1458,7 +1856,7 @@ mod tests {
     }
 
     #[test]
-    fn test_speaker_brain_excludes_non_streamer_segments_and_titles_from_streamer_line() {
+    fn test_speaker_diarizer_excludes_non_streamer_segments_and_titles_from_streamer_line() {
         let mut npc1 = make_seg(1, 0.0, 12.0, "Wait! What happened to the reactor core in sector seven?!");
         npc1.is_streamer = Some(false);
         npc1.streamer_score = Some(0.14);
@@ -1520,6 +1918,105 @@ mod tests {
             "Expected zero filler clips from find_more_clip_candidates, got {}",
             more.len()
         );
+    }
+
+    #[test]
+    fn test_ignore_other_language_splits_mixed_hinglish_and_english_segment() {
+        let mixed_text = "okey toh bhaai, is video mein bhoat credit neon man ko, phik hai? I will would prefer I would prefer neon man ki video dhek lunga mein kyunki short mein pata chal jayega";
+        let words: Vec<Word> = mixed_text
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, w)| Word {
+                word: format!(" {}", w),
+                start: i as f64,
+                end: (i as f64) + 0.8,
+                start_formatted: None,
+                end_formatted: None,
+                probability: Some(0.9),
+            })
+            .collect();
+        let seg = Segment {
+            id: 1,
+            start: 0.0,
+            end: words.len() as f64,
+            start_formatted: "00:00:00".to_string(),
+            end_formatted: "00:00:32".to_string(),
+            text: mixed_text.to_string(),
+            words,
+            is_streamer: None,
+            streamer_score: None,
+        };
+
+        let filtered = split_and_filter_segments_by_language(&[seg], "hinglish", true);
+        assert_eq!(
+            filtered.len(),
+            2,
+            "Expected mixed segment to split into 2 Hinglish parts, got {:?}",
+            filtered
+        );
+        assert!(filtered[0].text.contains("is video mein"));
+        assert!(!filtered[0].text.contains("I will would prefer"));
+        assert!(filtered[1].text.contains("neon man ki video dhek lunga"));
+        assert!(!filtered[1].text.contains("I will would prefer"));
+        assert!(filtered[1].start > filtered[0].end);
+    }
+
+    #[test]
+    fn test_filter_existing_clips_drops_other_language_clip_instead_of_refilling() {
+        let raw_segs = vec![
+            make_seg(1, 0.0, 20.0, "Hostiles detected near the reactor core, stand by for extraction commander."),
+            make_seg(2, 20.0, 40.0, "Arre bhai dekho ye kya crazy scene ho gaya yahan pe, bahut maza aaya yaar!"),
+        ];
+        let filtered = split_and_filter_segments_by_language(&raw_segs, "hinglish", true);
+        let english_clip = ClipCandidate {
+            id: "c1".into(),
+            title: "Hostiles detected near the reactor".into(),
+            peak_energy: 0.7,
+            words_per_sec: 2.0,
+            start_sec: 0.0,
+            end_sec: 19.0,
+            duration_sec: 19.0,
+            preview_text: "Hostiles detected near the reactor core, stand by for extraction commander.".into(),
+            hook_tags: vec![],
+            ai_score: None,
+            ai_reason: None,
+        };
+        let hinglish_clip = ClipCandidate {
+            id: "c2".into(),
+            title: "Arre bhai dekho ye kya crazy scene".into(),
+            peak_energy: 0.8,
+            words_per_sec: 2.2,
+            start_sec: 20.0,
+            end_sec: 39.0,
+            duration_sec: 19.0,
+            preview_text: "Arre bhai dekho ye kya crazy scene ho gaya yahan pe, bahut maza aaya yaar!".into(),
+            hook_tags: vec![],
+            ai_score: None,
+            ai_reason: None,
+        };
+
+        let kept = filter_existing_clips_by_language(&[english_clip, hinglish_clip], &raw_segs, &filtered);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "c2");
+    }
+
+    #[test]
+    fn test_ignore_other_language_hindi_and_english_modes() {
+        let segs = vec![
+            make_seg(1, 0.0, 10.0, "अरे भाई देखो क्या सीन है।"),
+            make_seg(2, 10.0, 20.0, "Hostiles detected near the reactor core, stand by for extraction."),
+        ];
+
+        let hi_only = split_and_filter_segments_by_language(&segs, "hi", true);
+        assert_eq!(hi_only.len(), 1);
+        assert!(hi_only[0].text.contains("अरे भाई"));
+
+        let en_only = split_and_filter_segments_by_language(&segs, "en", true);
+        assert_eq!(en_only.len(), 1);
+        assert!(en_only[0].text.contains("Hostiles detected"));
+
+        let off = split_and_filter_segments_by_language(&segs, "hi", false);
+        assert_eq!(off.len(), 2);
     }
 
     #[test]

@@ -11,6 +11,7 @@ __pycache__/
 venv/
 
 # Runtime Media, Library, Models & Portable Binaries
+/data/
 /data/downloads/
 /data/library/
 /data/session_cache/

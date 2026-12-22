@@ -32,6 +32,8 @@ interface CommandOmnibarProps {
   onSelectModel: (model: WhisperModelId) => void;
   selectedLanguage: LanguageMode;
   onSelectLanguage: (lang: LanguageMode) => void;
+  ignoreOtherLanguage: boolean;
+  onToggleIgnoreOtherLanguage: (val: boolean) => void;
   isProcessing: boolean;
   onSubmit: () => void;
   onStop: () => void;
@@ -54,6 +56,8 @@ export function CommandOmnibar({
   onSelectModel,
   selectedLanguage,
   onSelectLanguage,
+  ignoreOtherLanguage,
+  onToggleIgnoreOtherLanguage,
   isProcessing,
   onSubmit,
   onStop,
@@ -346,6 +350,20 @@ export function CommandOmnibar({
                   </button>
                 );
               })}
+            </div>
+            <div className="mt-2 border-t border-white/[0.08] pt-2">
+              <label
+                title="Split mixed-language lines by timestamp and remove speech in other languages from transcript and auto clips"
+                className="flex cursor-pointer items-center gap-2 rounded-2xl px-3 py-2 text-xs text-zinc-200 transition-colors hover:bg-white/[0.06]"
+              >
+                <input
+                  type="checkbox"
+                  checked={ignoreOtherLanguage}
+                  onChange={(e) => onToggleIgnoreOtherLanguage(e.target.checked)}
+                  className="accent-pink-400"
+                />
+                <span className="font-medium">Ignore Other Language</span>
+              </label>
             </div>
           </motion.div>
         )}

@@ -31,6 +31,8 @@ interface TranscriptViewProps {
   onToggleTimestamps: (val: boolean) => void;
   includePeaks: boolean;
   onTogglePeaks: (val: boolean) => void;
+  ignoreOtherLanguage: boolean;
+  onToggleIgnoreOtherLanguage: (val: boolean) => void;
   onCopyFull: () => void;
   onCopyLine: (text: string) => void;
   onSaveTxt: () => void;
@@ -50,6 +52,8 @@ export function TranscriptView({
   onToggleTimestamps,
   includePeaks,
   onTogglePeaks,
+  ignoreOtherLanguage,
+  onToggleIgnoreOtherLanguage,
   onCopyFull,
   onCopyLine,
   onSaveTxt,
@@ -205,6 +209,19 @@ export function TranscriptView({
                 className="accent-cyan-400"
               />
               <span>Audio Peaks</span>
+            </label>
+
+            <label
+              title="Split mixed-language lines by timestamp and hide speech in other languages from transcript & auto clips"
+              className="flex cursor-pointer items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs text-zinc-300 hover:text-[#F5F5FA]"
+            >
+              <input
+                type="checkbox"
+                checked={ignoreOtherLanguage}
+                onChange={(e) => onToggleIgnoreOtherLanguage(e.target.checked)}
+                className="accent-pink-400"
+              />
+              <span>Ignore Other Language</span>
             </label>
           </div>
 

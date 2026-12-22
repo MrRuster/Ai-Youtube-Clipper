@@ -13,9 +13,10 @@ av>=13.0.0
 onnxruntime>=1.19.0
 torch>=2.3.0
 indic-transliteration>=2.3.0
+# Highlight selector (portable official ggml-org/llama.cpp CUDA runtime, auto-downloaded, no Ollama required):
+huggingface-hub>=0.24.0
 
 # Optional fallback backends (only needed if CTranslate2/faster-whisper is unavailable):
 # openai-whisper>=20240930
 # optimum[onnxruntime]>=1.23.0
-# transformers>=4.45.0
 # torch-directml>=0.2.0

@@ -169,6 +169,9 @@ export function App() {
   const [camModalFrame, setCamModalFrame] = useState<ClipFramePreview | null>(null);
   const [captionModalPending, setCaptionModalPending] = useState<CaptionModalPending | null>(null);
   const [findingMoreClips, setFindingMoreClips] = useState(false);
+  const [relookingClips, setRelookingClips] = useState(false);
+  const [relookProgress, setRelookProgress] = useState(0);
+  const [relookStatus, setRelookStatus] = useState("");
   const [clipsExhausted, setClipsExhausted] = useState(false);
   const [reviewedClipIds, setReviewedClipIds] = useState<Set<string>>(() => new Set());
   const [reviewedCustomClipIds, setReviewedCustomClipIds] = useState<Set<string>>(() => new Set());
@@ -192,6 +195,8 @@ export function App() {
   // Transcript preferences
   const [includeTimestamps, setIncludeTimestamps] = useState(true);
   const [includePeaks, setIncludePeaks] = useState(true);
+  const [ignoreOtherLanguage, setIgnoreOtherLanguage] = useState(false);
+  const [filteredSegments, setFilteredSegments] = useState<Segment[] | null>(null);
 
   // Singleton HTML5 <audio> playback state (served over local Rust HTTP byte-range server)
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -1135,11 +1140,75 @@ export function App() {
   }, [isProcessing, peaks, currentAudioSec]);
 
   const displaySegments = useMemo(() => {
+    if (ignoreOtherLanguage && filteredSegments !== null) {
+      return filteredSegments;
+    }
     if (selectedLanguage === "hinglish") {
       return convertSegmentsToHinglish(segments);
     }
     return segments;
-  }, [segments, selectedLanguage]);
+  }, [segments, selectedLanguage, ignoreOtherLanguage, filteredSegments]);
+
+  const handleToggleIgnoreOtherLanguage = useCallback(
+    async (enabled: boolean) => {
+      setIgnoreOtherLanguage(enabled);
+      if (segments.length === 0) {
+        setFilteredSegments(null);
+        return;
+      }
+      try {
+        const res = await invoke<{ segments: Segment[]; clips: ClipCandidate[] }>(
+          "filter_session_language",
+          {
+            language: selectedLanguage,
+            ignoreOtherLanguage: enabled,
+          }
+        );
+        setFilteredSegments(enabled ? res.segments : null);
+        if (!isProcessing) {
+          setClips(res.clips);
+          setClipsExhausted(false);
+        }
+        if (enabled) {
+          pushToast(
+            "Other Language Ignored",
+            "info",
+            `Kept ${res.segments.length} target-language segment(s) & updated ${res.clips.length} auto clip(s).`
+          );
+        }
+      } catch (err) {
+        pushToast("Language Filter Failed", "error", String(err));
+      }
+    },
+    [segments.length, selectedLanguage, isProcessing, pushToast]
+  );
+
+  // Re-apply active language filter whenever the language mode or base segments change (after processing completes).
+  useEffect(() => {
+    if (!ignoreOtherLanguage || isProcessing || segments.length === 0) {
+      if (!ignoreOtherLanguage) {
+        setFilteredSegments(null);
+      }
+      return;
+    }
+    let cancelled = false;
+    void invoke<{ segments: Segment[]; clips: ClipCandidate[] }>(
+      "filter_session_language",
+      {
+        language: selectedLanguage,
+        ignoreOtherLanguage: true,
+      }
+    )
+      .then((res) => {
+        if (cancelled) return;
+        setFilteredSegments(res.segments);
+        setClips(res.clips);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [ignoreOtherLanguage, selectedLanguage, isProcessing, segments]);
 
   const liveLines = useMemo(
     () => buildMergedTranscript(displaySegments, visiblePeaks),
@@ -1244,6 +1313,7 @@ export function App() {
         urlOrPath: target,
         model: selectedModel,
         language: selectedLanguage,
+        ignoreOtherLanguage,
         runId: nextRunId,
       });
       activeRunIdRef.current = res.run_id;
@@ -1378,6 +1448,7 @@ export function App() {
       const actualRunId = await invoke<number>("reprocess_clips_audio", {
         model: selectedModel,
         language: selectedLanguage,
+        ignoreOtherLanguage,
         runId: nextRunId,
       });
       activeRunIdRef.current = actualRunId;
@@ -1440,8 +1511,62 @@ export function App() {
     [safeStopAudio, pushToast, refreshLogs, ensureSessionThumbnail, hydrateCustomClipsFromSession]
   );
 
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listen<{ progress: number; message: string }>("yttcliper://evaluator", (event) => {
+      setRelookProgress(event.payload.progress);
+      setRelookStatus(event.payload.message);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  const handleAiRelook = useCallback(async () => {
+    setRelookingClips(true);
+    setRelookProgress(0);
+    setRelookStatus("Starting local GPU LLM clip selection...");
+    try {
+      const res = await invoke<{
+        clips: ClipCandidate[];
+        provider: string;
+        window_count: number;
+        elapsed_secs: number;
+      }>("rerun_clip_evaluator", {
+        language: selectedLanguage,
+        ignoreOtherLanguage,
+      });
+      setClips(res.clips);
+      setClipsExhausted(false);
+      pushToast(
+        "AI Relook Complete",
+        "success",
+        `Selected ${res.clips.length} clip(s) across ${res.window_count} window(s) via ${res.provider} (${res.elapsed_secs.toFixed(1)}s).`,
+        5500
+      );
+      void refreshLibrary();
+      void refreshLogs();
+    } catch (err) {
+      const msg = String(err);
+      if (!msg.toLowerCase().includes("cancelled")) {
+        pushToast("AI Relook Failed", "error", msg, 5500);
+      } else {
+        pushToast("AI Relook Stopped", "info", "Cancelled before completion.");
+      }
+      void refreshLogs();
+    } finally {
+      setRelookingClips(false);
+      setRelookProgress(0);
+      setRelookStatus("");
+    }
+  }, [selectedLanguage, ignoreOtherLanguage, pushToast, refreshLibrary, refreshLogs]);
+
   const handleFindMoreClips = useCallback(async () => {
     setFindingMoreClips(true);
+    setRelookProgress(0);
+    setRelookStatus("Scanning transcript for additional distinct clips...");
     try {
       const res = await invoke<FindMoreClipsResponse>("find_more_clips");
       setClips(res.all_clips);
@@ -1457,23 +1582,29 @@ export function App() {
         pushToast(
           `Found ${res.added_clips.length} More Clip${res.added_clips.length === 1 ? "" : "s"}`,
           "success",
-          `Total ${res.all_clips.length} clips discovered from script analysis.`
+          `Total ${res.all_clips.length} clips selected by local GPU LLM.`
         );
       } else {
         setClipsExhausted(true);
         pushToast(
           "No More Distinct Clips Found",
           "info",
-          "All discoverable moments from this script have been surfaced."
+          "The LLM reviewed the full transcript and found no additional clips worth sharing."
         );
       }
       void refreshLibrary();
       void refreshLogs();
     } catch (err) {
       const msg = String(err);
-      pushToast("Clip Discovery Failed", "error", msg);
+      if (!msg.toLowerCase().includes("cancelled")) {
+        pushToast("Clip Discovery Failed", "error", msg);
+      } else {
+        pushToast("Find More Clips Stopped", "info", "Cancelled before completion.");
+      }
     } finally {
       setFindingMoreClips(false);
+      setRelookProgress(0);
+      setRelookStatus("");
     }
   }, [pushToast, refreshLibrary, refreshLogs]);
 
@@ -1649,6 +1780,12 @@ export function App() {
   const handleUnloadSession = useCallback(async () => {
     try {
       safeStopAudio();
+      const el = audioRef.current;
+      if (el) {
+        el.removeAttribute("src");
+        el.load();
+      }
+      setAudioStreamUrl(null);
       await invoke("unload_session");
       pendingSegmentsRef.current = [];
       seenSegmentKeysRef.current.clear();
@@ -1690,6 +1827,15 @@ export function App() {
   const handleDeleteLibrarySession = useCallback(
     async (id: string) => {
       try {
+        if (activeSessionId === id) {
+          safeStopAudio();
+          const el = audioRef.current;
+          if (el) {
+            el.removeAttribute("src");
+            el.load();
+          }
+          setAudioStreamUrl(null);
+        }
         await invoke("delete_library_session", { id });
         if (activeSessionId === id) {
           safeStopAudio();
@@ -2088,9 +2234,10 @@ export function App() {
         }}
         onError={() => {
           const el = audioRef.current;
+          const activeSrc = el?.getAttribute("src");
           const code = el?.error?.code ?? 0;
           const msg = el?.error?.message || `Media playback error (code ${code})`;
-          if (audioStreamUrl) {
+          if (audioStreamUrl && activeSrc) {
             reportErrorToBackend("AudioElementError", msg);
             pushToast("Audio Stream Warning", "warning", msg);
           }
@@ -2167,6 +2314,8 @@ export function App() {
               onSelectModel={setSelectedModel}
               selectedLanguage={selectedLanguage}
               onSelectLanguage={setSelectedLanguage}
+              ignoreOtherLanguage={ignoreOtherLanguage}
+              onToggleIgnoreOtherLanguage={(val) => void handleToggleIgnoreOtherLanguage(val)}
               isProcessing={isProcessing}
               onSubmit={() => void handleStartTranscription()}
               onStop={() => void handleStopTranscription()}
@@ -2360,6 +2509,8 @@ export function App() {
             onToggleTimestamps={setIncludeTimestamps}
             includePeaks={includePeaks}
             onTogglePeaks={setIncludePeaks}
+            ignoreOtherLanguage={ignoreOtherLanguage}
+            onToggleIgnoreOtherLanguage={(val) => void handleToggleIgnoreOtherLanguage(val)}
             onCopyFull={handleCopyFullTranscript}
             onCopyLine={(txt) => void copyText(txt, "Copied line to clipboard!")}
             onSaveTxt={() => void handleSaveTxt()}
@@ -2396,6 +2547,9 @@ export function App() {
               audioPositionSecs={audioPositionSecs}
               exportingClipIds={exportingClipIds}
               findingMoreClips={findingMoreClips}
+              relookingClips={relookingClips}
+              relookProgress={relookProgress}
+              relookStatus={relookStatus}
               clipsExhausted={clipsExhausted}
               reviewedClipIds={reviewedClipIds}
               newlyAddedClipIds={newlyAddedClipIds}
@@ -2403,6 +2557,7 @@ export function App() {
               onUpdateClipEdit={handleUpdateClipEdit}
               onToggleReviewedClip={handleToggleReviewedClip}
               onFindMoreClips={() => void handleFindMoreClips()}
+              onAiRelook={() => void handleAiRelook()}
               onReprocessAudio={() => void handleReprocessClipsAudio()}
               onStopProcessing={() => void handleStopTranscription()}
               onDeleteClips={(ids) => void handleDeleteAutoClips(ids)}

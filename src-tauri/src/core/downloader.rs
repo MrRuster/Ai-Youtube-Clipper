@@ -641,87 +641,6 @@ impl Downloader {
         }
     }
 
-    fn run_cancellable(
-        mut cmd: Command,
-        cancel_token: &Arc<CancellationToken>,
-        err_context: &str,
-        log_source: &str,
-    ) -> Result<std::process::Output, String> {
-        if cancel_token.is_cancelled() {
-            return Err("Cancelled by user".to_string());
-        }
-
-        AppLogger::emit_cmd_line("CMD", "info", format_cmd_for_log(&cmd));
-        apply_bin_env(&mut cmd);
-        apply_low_priority_no_window(&mut cmd);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("{}: {}", err_context, e))?;
-        cancel_token.set_child_pid(Some(child.id()));
-
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let src_err = log_source.to_string();
-
-        let stdout_handle = thread::spawn(move || {
-            let mut collected = String::new();
-            if let Some(pipe) = stdout_pipe {
-                read_stream_chunks(pipe, |line| {
-                    collected.push_str(line);
-                    collected.push('\n');
-                });
-            }
-            collected.into_bytes()
-        });
-
-        let stderr_handle = thread::spawn(move || {
-            let mut collected = String::new();
-            if let Some(pipe) = stderr_pipe {
-                read_stream_chunks(pipe, |line| {
-                    collected.push_str(line);
-                    collected.push('\n');
-                    AppLogger::emit_cmd_line(&src_err, "stderr", line);
-                });
-            }
-            collected.into_bytes()
-        });
-
-        let status = loop {
-            if cancel_token.is_cancelled() {
-                let _ = child.kill();
-                let _ = child.wait();
-                cancel_token.set_child_pid(None);
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err("Cancelled by user".to_string());
-            }
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => thread::sleep(Duration::from_millis(40)),
-                Err(e) => {
-                    cancel_token.set_child_pid(None);
-                    return Err(format!("{}: {}", err_context, e));
-                }
-            }
-        };
-        cancel_token.set_child_pid(None);
-
-        let stdout = stdout_handle.join().unwrap_or_default();
-        let stderr = stderr_handle.join().unwrap_or_default();
-
-        if cancel_token.is_cancelled() {
-            return Err("Cancelled by user".to_string());
-        }
-
-        Ok(Output {
-            status,
-            stdout,
-            stderr,
-        })
-    }
-
     /// Runs `<bin_dir>/yt-dlp.exe -U` when using the portable binary, otherwise falls back cleanly
     /// to system `yt-dlp -U` or `python -m pip install -U yt-dlp`.
     pub fn update_ytdlp() -> Result<String, String> {
@@ -1008,6 +927,42 @@ sys.exit(1)
         }
     }
 
+    /// Probes the primary audio stream codec name (lowercased) via ffprobe.
+    pub fn probe_audio_codec(file_path: &Path) -> Option<String> {
+        let mut cmd = ffprobe_command();
+        cmd.args([
+            "-v", "error",
+            "-select_streams", "a:0",
+            "-show_entries", "stream=codec_name",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(file_path);
+        apply_low_priority_no_window(&mut cmd);
+
+        let output = cmd.output().ok()?;
+        if output.status.success() {
+            let s = String::from_utf8_lossy(&output.stdout).trim().to_ascii_lowercase();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Maps an audio codec name to a native container extension for zero-re-encode stream copy.
+    pub fn stream_copy_ext_for_codec(codec: &str) -> Option<&'static str> {
+        match codec.trim().to_ascii_lowercase().as_str() {
+            "aac" | "alac" => Some("m4a"),
+            "mp3" => Some("mp3"),
+            "opus" | "vorbis" => Some("ogg"),
+            "flac" => Some("flac"),
+            _ => None,
+        }
+    }
+
     /// Checks if a file path has a video extension.
     pub fn is_video_file(path: &Path) -> bool {
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
@@ -1024,30 +979,193 @@ sys.exit(1)
         )
     }
 
-    /// Extracts clean MP3 audio track from a local video using FFmpeg (-threads 2, Below Normal priority).
-    pub fn extract_audio_from_video(
-        video_path: &Path,
-        output_mp3: &Path,
+    fn run_ffmpeg_extract_with_progress<F>(
+        mut cmd: Command,
+        expected_duration_secs: f64,
+        label_prefix: &str,
         cancel_token: &Arc<CancellationToken>,
-    ) -> Result<(), String> {
+        on_progress: &F,
+    ) -> Result<std::process::Output, String>
+    where
+        F: Fn(f32, String),
+    {
+        if cancel_token.is_cancelled() {
+            return Err("Cancelled by user".to_string());
+        }
+
+        AppLogger::emit_cmd_line("CMD", "info", format_cmd_for_log(&cmd));
+        apply_bin_env(&mut cmd);
+        apply_low_priority_no_window(&mut cmd);
+        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to invoke ffmpeg. Ensure FFmpeg is installed and in PATH: {}", e))?;
+        cancel_token.set_child_pid(Some(child.id()));
+
+        let stderr_pipe = child.stderr.take();
+        let max_pct_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let last_logged_bucket = Arc::new(AtomicI32::new(-1));
+        let prefix = label_prefix.to_string();
+
+        // Read FFmpeg stderr on a background thread while the main loop watches cancellation.
+        let (tx, rx) = std::sync::mpsc::channel::<(f32, String)>();
+        let stderr_handle = thread::spawn(move || {
+            let mut collected = String::new();
+            if let Some(pipe) = stderr_pipe {
+                read_stream_chunks(pipe, |line| {
+                    collected.push_str(line);
+                    collected.push('\n');
+                    if let Some(upd) = parse_ffmpeg_progress_line(line, expected_duration_secs) {
+                        let pct = monotonic_clamp(&max_pct_bits, upd.progress);
+                        let msg = match (pct > 0.0, upd.downloaded_bytes, upd.speed.as_deref()) {
+                            (true, Some(sz), Some(spd)) => {
+                                format!("{} {:.1}% ({}) • {}", prefix, pct, format_file_size(sz), spd)
+                            }
+                            (true, Some(sz), None) => {
+                                format!("{} {:.1}% ({})", prefix, pct, format_file_size(sz))
+                            }
+                            (true, None, Some(spd)) => format!("{} {:.1}% • {}", prefix, pct, spd),
+                            (true, None, None) => format!("{} {:.1}%...", prefix, pct),
+                            (false, Some(sz), _) => format!("{} ({})...", prefix, format_file_size(sz)),
+                            (false, None, _) => format!("{}...", prefix),
+                        };
+                        if should_log_dl_milestone(&last_logged_bucket, pct) {
+                            AppLogger::emit_cmd_line("FFMPEG", "stderr", &msg);
+                        }
+                        let _ = tx.send((pct, msg));
+                    } else if !line.trim().is_empty() {
+                        AppLogger::emit_cmd_line("FFMPEG", "stderr", line);
+                    }
+                });
+            }
+            collected.into_bytes()
+        });
+
+        let status = loop {
+            while let Ok((pct, msg)) = rx.try_recv() {
+                on_progress(pct, msg);
+            }
+            if cancel_token.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                cancel_token.set_child_pid(None);
+                let _ = stderr_handle.join();
+                return Err("Cancelled by user".to_string());
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => thread::sleep(Duration::from_millis(60)),
+                Err(e) => {
+                    cancel_token.set_child_pid(None);
+                    let _ = stderr_handle.join();
+                    return Err(format!("Failed waiting for FFmpeg: {}", e));
+                }
+            }
+        };
+        cancel_token.set_child_pid(None);
+        let stderr = stderr_handle.join().unwrap_or_default();
+        while let Ok((pct, msg)) = rx.try_recv() {
+            on_progress(pct, msg);
+        }
+
+        if cancel_token.is_cancelled() {
+            return Err("Cancelled by user".to_string());
+        }
+
+        Ok(Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        })
+    }
+
+    /// Extracts audio from a local video file cleanly.
+    /// Uses zero-re-encode stream copy (`-c:a copy`) for native codecs (AAC/ALAC/MP3/Opus/Vorbis/FLAC),
+    /// falling back to MP3 encoding only when required, while reporting live FFmpeg progress.
+    pub fn extract_audio_from_video_fast<F>(
+        video_path: &Path,
+        session_cache_dir: &Path,
+        base_name: &str,
+        expected_duration_secs: f64,
+        cancel_token: &Arc<CancellationToken>,
+        on_progress: &F,
+    ) -> Result<PathBuf, String>
+    where
+        F: Fn(f32, String),
+    {
+        let codec_opt = Self::probe_audio_codec(video_path);
+        if let Some(ref codec) = codec_opt {
+            if let Some(copy_ext) = Self::stream_copy_ext_for_codec(codec) {
+                let target_path = session_cache_dir.join(format!("{}_session.{}", base_name, copy_ext));
+                on_progress(
+                    1.0,
+                    format!("Extracting native {} audio (fast stream copy)...", codec.to_uppercase()),
+                );
+                AppLogger::info(format!(
+                    "Extracting local video audio via stream copy (codec: {} -> .{}).",
+                    codec, copy_ext
+                ));
+
+                let mut cmd = ffmpeg_command();
+                cmd.args(["-y", "-i"])
+                    .arg(video_path)
+                    .args(["-vn", "-sn", "-dn", "-map", "0:a:0", "-c:a", "copy"]);
+                if copy_ext == "m4a" {
+                    cmd.args(["-movflags", "+faststart"]);
+                }
+                cmd.arg(&target_path);
+
+                let output = Self::run_ffmpeg_extract_with_progress(
+                    cmd,
+                    expected_duration_secs,
+                    "Extracting audio",
+                    cancel_token,
+                    on_progress,
+                )?;
+                if output.status.success()
+                    && target_path.exists()
+                    && std::fs::metadata(&target_path).map(|m| m.len()).unwrap_or(0) > 0
+                {
+                    return Ok(target_path);
+                }
+                let _ = std::fs::remove_file(&target_path);
+                AppLogger::warn(format!(
+                    "Stream copy failed for codec '{}'; falling back to MP3 encoding.",
+                    codec
+                ));
+            }
+        }
+
+        let target_mp3 = session_cache_dir.join(format!("{}_session.mp3", base_name));
+        let codec_note = codec_opt.as_deref().unwrap_or("unknown");
+        on_progress(
+            1.0,
+            format!("Converting {} audio to MP3...", codec_note.to_uppercase()),
+        );
+        AppLogger::info(format!(
+            "Transcoding local video audio to MP3 (source codec: {}).",
+            codec_note
+        ));
+
         let mut cmd = ffmpeg_command();
-        cmd.args(["-y", "-threads", "2", "-i"])
+        cmd.args(["-y", "-i"])
             .arg(video_path)
-            .args(["-vn", "-acodec", "libmp3lame", "-q:a", "2"])
-            .arg(output_mp3);
+            .args(["-vn", "-sn", "-dn", "-map", "0:a:0", "-acodec", "libmp3lame", "-q:a", "2"])
+            .arg(&target_mp3);
 
-        let output = Self::run_cancellable(
+        let output = Self::run_ffmpeg_extract_with_progress(
             cmd,
+            expected_duration_secs,
+            "Converting audio",
             cancel_token,
-            "Failed to invoke ffmpeg. Ensure FFmpeg is installed and in PATH",
-            "FFMPEG",
+            on_progress,
         )?;
-
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
             return Err(format!("FFmpeg failed to extract audio from video: {}", err));
         }
-        Ok(())
+        Ok(target_mp3)
     }
 
     /// MP3-first workflow for URLs (cleaning previous session cache) or direct local audio/video handling.
@@ -1077,21 +1195,26 @@ sys.exit(1)
             let duration = Self::probe_duration(&local_path).unwrap_or(0.0);
 
             if Self::is_video_file(&local_path) {
-                progress_callback(10.0, format!("Extracting audio from '{}' (FFmpeg -threads 2)...", title));
                 if local_path.parent() != Some(session_cache_dir) {
                     Self::clean_session_cache(session_cache_dir);
                 }
 
                 let clean_name = title.replace(|c: char| !c.is_alphanumeric() && c != '_' && c != '-', "");
-                let target_mp3 = session_cache_dir.join(format!("{}_session.mp3", if clean_name.is_empty() { "video" } else { &clean_name }));
+                let base_name = if clean_name.is_empty() { "video" } else { &clean_name };
+                let target_audio = Self::extract_audio_from_video_fast(
+                    &local_path,
+                    session_cache_dir,
+                    base_name,
+                    duration,
+                    cancel_token,
+                    &progress_callback,
+                )?;
 
-                Self::extract_audio_from_video(&local_path, &target_mp3, cancel_token)?;
-
-                let audio_duration = Self::probe_duration(&target_mp3).unwrap_or(duration);
+                let audio_duration = Self::probe_duration(&target_audio).unwrap_or(duration);
                 progress_callback(100.0, "Video audio extracted cleanly.".to_string());
 
                 return Ok(DownloadedMedia {
-                    audio_path: target_mp3,
+                    audio_path: target_audio,
                     video_path: Some(local_path),
                     is_video: true,
                     is_session_cached_mp3: true,
@@ -1442,6 +1565,19 @@ mod tests {
         assert!((upd.progress - 50.0).abs() < 0.1);
         assert_eq!(upd.downloaded_bytes, Some(2048 * 1024));
         assert_eq!(upd.speed.as_deref(), Some("2.0x"));
+    }
+
+    #[test]
+    fn test_stream_copy_ext_for_codec() {
+        assert_eq!(Downloader::stream_copy_ext_for_codec("aac"), Some("m4a"));
+        assert_eq!(Downloader::stream_copy_ext_for_codec("AAC"), Some("m4a"));
+        assert_eq!(Downloader::stream_copy_ext_for_codec("alac"), Some("m4a"));
+        assert_eq!(Downloader::stream_copy_ext_for_codec("mp3"), Some("mp3"));
+        assert_eq!(Downloader::stream_copy_ext_for_codec("opus"), Some("ogg"));
+        assert_eq!(Downloader::stream_copy_ext_for_codec("vorbis"), Some("ogg"));
+        assert_eq!(Downloader::stream_copy_ext_for_codec("flac"), Some("flac"));
+        assert_eq!(Downloader::stream_copy_ext_for_codec("pcm_s16le"), None);
+        assert_eq!(Downloader::stream_copy_ext_for_codec("ac3"), None);
     }
 
     #[test]

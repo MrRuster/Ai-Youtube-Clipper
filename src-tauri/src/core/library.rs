@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -171,20 +171,47 @@ fn sha256_hex_bytes(data: &[u8]) -> String {
     digest.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-fn sha256_file_prefix(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path)
-        .map_err(|e| format!("Failed to open file for SHA-256 hashing: {}", e))?;
-    let mut hasher = Sha256::new();
+const HASH_CHUNK_BYTES: u64 = 4 * 1024 * 1024; // 4 MB head + 4 MB tail (max 8 MB read)
+
+fn read_up_to(file: &mut File, hasher: &mut Sha256, max_bytes: u64) -> Result<(), String> {
     let mut buf = [0u8; 64 * 1024];
-    loop {
+    let mut remaining = max_bytes;
+    while remaining > 0 {
+        let to_read = (buf.len() as u64).min(remaining) as usize;
         let n = file
-            .read(&mut buf)
+            .read(&mut buf[..to_read])
             .map_err(|e| format!("Failed to read file for SHA-256 hashing: {}", e))?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        remaining -= n as u64;
     }
+    Ok(())
+}
+
+/// Computes a fast, bounded SHA-256 fingerprint (file length + first 4 MB + last 4 MB)
+/// so multi-gigabyte local recordings resolve in milliseconds instead of reading the whole file.
+fn sha256_file_prefix(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("Failed to open file for SHA-256 hashing: {}", e))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Failed to read file metadata for hashing: {}", e))?
+        .len();
+
+    let mut hasher = Sha256::new();
+    hasher.update(file_len.to_le_bytes());
+
+    if file_len <= HASH_CHUNK_BYTES * 2 {
+        read_up_to(&mut file, &mut hasher, file_len)?;
+    } else {
+        read_up_to(&mut file, &mut hasher, HASH_CHUNK_BYTES)?;
+        file.seek(SeekFrom::End(-(HASH_CHUNK_BYTES as i64)))
+            .map_err(|e| format!("Failed to seek file tail for SHA-256 hashing: {}", e))?;
+        read_up_to(&mut file, &mut hasher, HASH_CHUNK_BYTES)?;
+    }
+
     let digest = hasher.finalize();
     let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
     Ok(hex[..16].to_string())
@@ -795,6 +822,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_sha256_file_prefix_bounded_and_tail_sensitive() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ytt_hash_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = dir.join("a.bin");
+        let p2 = dir.join("b.bin");
+        let size = 10 * 1024 * 1024; // 10 MB (> 8 MB threshold)
+
+        {
+            let mut f1 = File::create(&p1).unwrap();
+            let mut f2 = File::create(&p2).unwrap();
+            let zeros = vec![0u8; 64 * 1024];
+            let mut written = 0usize;
+            while written + zeros.len() <= size {
+                f1.write_all(&zeros).unwrap();
+                f2.write_all(&zeros).unwrap();
+                written += zeros.len();
+            }
+            // Flip a byte inside the final 4 MB tail
+            f1.seek(SeekFrom::End(-16)).unwrap();
+            f1.write_all(b"TAIL_VERSION_111").unwrap();
+            f2.seek(SeekFrom::End(-16)).unwrap();
+            f2.write_all(b"TAIL_VERSION_222").unwrap();
+        }
+
+        let h1 = sha256_file_prefix(&p1).unwrap();
+        let h2 = sha256_file_prefix(&p2).unwrap();
+        let h1_again = sha256_file_prefix(&p1).unwrap();
+        assert_eq!(h1.len(), 16);
+        assert_eq!(h1, h1_again);
+        assert_ne!(h1, h2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_youtube_id_canonicalization() {
         assert_eq!(
             extract_youtube_video_id("https://www.youtube.com/watch?v=tHVDFQKxskY&t=12s"),
@@ -903,6 +974,8 @@ mod tests {
                 duration_sec: 15.0,
                 preview_text: "Hello streamer test".into(),
                 hook_tags: vec![],
+                ai_score: None,
+                ai_reason: None,
             },
             start_delta: Some(-2.0),
             end_delta: Some(5.0),

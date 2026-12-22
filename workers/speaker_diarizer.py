@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Lightweight Streamer vs. Game Voiceprint Brain (ONNX Runtime <= 0.4 GB VRAM, Low CPU).
+Lightweight Streamer vs. Game Speaker Diarizer (ONNX Runtime <= 0.4 GB VRAM, Low CPU).
 
 Runs sequentially after Whisper unloads:
 - Loads a lightweight ~25 MB WeSpeaker ResNet34 ONNX voiceprint model (no HF token, no Pyannote)
@@ -693,7 +693,7 @@ def analyze_speaker_voiceprints(
         try:
             session, active_provider = create_ort_session(resolved_model)
             input_name = session.get_inputs()[0].name
-            emit({"type": "status", "message": f"Speaker Voiceprint Brain active ({active_provider})"})
+            emit({"type": "status", "message": f"Speaker Diarizer active ({active_provider})"})
         except Exception as exc:
             emit({"type": "warning", "message": f"ONNX voiceprint init failed, using acoustic fallback: {exc}"})
             session = None
@@ -843,7 +843,7 @@ def analyze_speaker_voiceprints(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Lightweight Streamer vs. Game Voiceprint Brain")
+    parser = argparse.ArgumentParser(description="Lightweight Streamer vs. Game Speaker Diarizer")
     parser.add_argument("--audio", required=True, help="Path to local audio file")
     parser.add_argument("--transcript", required=True, help="Path to transcript JSON to tag in-place")
     parser.add_argument("--channel_id", default="", help="Normalized channel/source identifier")
@@ -875,7 +875,7 @@ def main() -> None:
             model_path=args.model_path or None,
         )
     except Exception as exc:
-        emit({"type": "error", "message": f"Speaker brain error: {exc}"})
+        emit({"type": "error", "message": f"Speaker diarizer error: {exc}"})
         sys.exit(1)
 
 

@@ -559,13 +559,24 @@ def convert_saved_segments_to_hinglish(segments: list[dict]) -> list[dict]:
     return out
 
 
-def resolve_language_options(language_mode: str) -> tuple[str, bool, str | None]:
+def resolve_language_options(language_mode: str, model_name: str = "") -> tuple[str | None, str, bool, str | None]:
+    """
+    Returns (lang_code, task, use_multilingual, initial_prompt).
+    - hinglish: use native Hindi Devanagari prompt so Whisper transcribes accurately without garbled
+      phonetic spellings, then convert Devanagari -> clean Roman Hinglish in post-processing.
+    - hi: native Hindi transcription in Devanagari script.
+    - en: use task="translate" with auto-detected language on models that support translation
+      (large-v3, medium, small). Note: large-v3-turbo was distilled without translation training.
+    """
     mode = (language_mode or "en").strip().lower()
     if mode == "hinglish":
-        return "hi", False, HINGLISH_INITIAL_PROMPT
+        return "hi", "transcribe", False, HINDI_INITIAL_PROMPT
     if mode in ("hi", "hindi"):
-        return "hi", False, HINDI_INITIAL_PROMPT
-    return "en", False, None
+        return "hi", "transcribe", False, HINDI_INITIAL_PROMPT
+    m_lower = (model_name or "").strip().lower()
+    if "turbo" in m_lower:
+        return "en", "transcribe", False, None
+    return None, "translate", False, None
 
 
 def reported_language_label(language_mode: str, detected: str | None) -> str:
@@ -574,7 +585,7 @@ def reported_language_label(language_mode: str, detected: str | None) -> str:
         return "hinglish"
     if mode in ("hi", "hindi"):
         return "hi"
-    return detected or "en"
+    return "en"
 
 
 def probe_audio_duration(audio_path: str) -> float:
@@ -660,7 +671,17 @@ def run_faster_whisper(
         WhisperModel, model_name, device, compute_type
     )
     load_elapsed = round(time.time() - load_t0, 2)
-    lang_code, use_multilingual, initial_prompt = resolve_language_options(language_mode)
+    lang_code, task_mode, use_multilingual, initial_prompt = resolve_language_options(
+        language_mode, model_name
+    )
+    if language_mode.strip().lower() == "en" and "turbo" in (model_name or "").lower():
+        emit({
+            "type": "status",
+            "message": (
+                "Note: large-v3-turbo has limited non-English -> English translation; "
+                "use Large-v3 or Small for translating non-English speech to English."
+            ),
+        })
     use_batched = active_device == "cuda"
     emit({
         "type": "status",
@@ -668,7 +689,7 @@ def run_faster_whisper(
             f"Engine ready ({load_elapsed}s): faster-whisper device={active_device}, "
             f"compute_type={active_compute}, batched={use_batched} "
             f"(batch_size={batch_size if use_batched else 1}, vad=True, "
-            f"word_timestamps=True, language={lang_code}, mode={language_mode})"
+            f"word_timestamps=True, language={lang_code or 'auto'}, task={task_mode}, mode={language_mode})"
         ),
     })
 
@@ -681,7 +702,7 @@ def run_faster_whisper(
     try:
         transcribe_kwargs = dict(
             language=lang_code,
-            task="transcribe",
+            task=task_mode,
             beam_size=5,
             word_timestamps=True,
             multilingual=use_multilingual,
@@ -899,13 +920,14 @@ def run_amd_torch_whisper(
     model = whisper.load_model(hf_or_ow_name, device=device)
     emit({"type": "status", "message": f"Transcribing on {label}..."})
 
-    lang_code, _, initial_prompt = resolve_language_options(language_mode)
+    lang_code, task_mode, _, initial_prompt = resolve_language_options(language_mode, model_name)
     start_time = time.time()
     try:
         result = model.transcribe(
             audio_path,
             fp16=use_fp16,
             language=lang_code,
+            task=task_mode,
             initial_prompt=initial_prompt,
             condition_on_previous_text=False,
             word_timestamps=True,
@@ -1059,9 +1081,22 @@ def run_whisper_cpp_vulkan(
             ["ffmpeg", "-y", "-v", "quiet", "-i", audio_path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav_path],
             check=True,
         )
-        lang_code, _, initial_prompt = resolve_language_options(language_mode)
+        lang_code, task_mode, _, initial_prompt = resolve_language_options(language_mode, model_name)
         out_prefix = os.path.join(tmp, "out")
-        wcpp_cmd = [cli_bin, "-m", ggml_path, "-f", wav_path, "-l", lang_code, "-oj", "-of", out_prefix]
+        wcpp_cmd = [
+            cli_bin,
+            "-m",
+            ggml_path,
+            "-f",
+            wav_path,
+            "-l",
+            lang_code or "auto",
+            "-oj",
+            "-of",
+            out_prefix,
+        ]
+        if task_mode == "translate":
+            wcpp_cmd.append("-tr")
         if initial_prompt:
             wcpp_cmd.extend(["--prompt", initial_prompt])
         subprocess.run(wcpp_cmd, check=True)

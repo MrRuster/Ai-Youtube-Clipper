@@ -25,7 +25,8 @@ use core::bin_manager::{
 };
 use core::clip_exporter::{export_clip_video, export_semaphore, extract_clip_frame_preview};
 use core::clip_scorer::{
-    convert_segments_to_hinglish, find_more_clip_candidates, generate_clip_candidates,
+    convert_segments_to_hinglish, filter_existing_clips_by_language,
+    generate_clip_candidates, split_and_filter_segments_by_language,
 };
 use core::downloader::{AppUpdateReport, Downloader, YtdlpProgressUpdate};
 use core::exporter::Exporter;
@@ -37,8 +38,9 @@ use core::library::{
 };
 use core::whisper_worker::{
     init_runtime_paths, is_installed_app_dir, probe_gpu_status, probe_whisper_status,
-    resolve_crash_log_path, resolve_data_dir, resolve_session_cache_dir, GpuInfo, GpuVendor,
-    SpeakerBrainRunner, WhisperProbeResult, WhisperWorkerRunner, WorkerStreamEvent,
+    resolve_crash_log_path, resolve_data_dir, resolve_session_cache_dir, ClipEvaluatorRunner,
+    GpuInfo, GpuVendor, SpeakerDiarizerRunner, WhisperProbeResult, WhisperWorkerRunner,
+    WorkerStreamEvent,
 };
 
 /// Paste your GitHub repository ("owner/repo" or "https://github.com/owner/repo")
@@ -67,9 +69,11 @@ pub struct AppState {
     pub segments: Mutex<Vec<Segment>>,
     pub peaks: Mutex<Vec<AudioPeak>>,
     pub clips: Mutex<Vec<ClipCandidate>>,
+    pub base_clips: Mutex<Vec<ClipCandidate>>,
     pub video_title: Mutex<String>,
     pub detected_language: Mutex<Option<String>>,
     pub selected_language: Mutex<Option<String>>,
+    pub ignore_other_language: AtomicBool,
     pub total_duration: Mutex<f64>,
 }
 
@@ -90,9 +94,11 @@ impl Default for AppState {
             segments: Mutex::new(Vec::new()),
             peaks: Mutex::new(Vec::new()),
             clips: Mutex::new(Vec::new()),
+            base_clips: Mutex::new(Vec::new()),
             video_title: Mutex::new(String::new()),
             detected_language: Mutex::new(None),
             selected_language: Mutex::new(None),
+            ignore_other_language: AtomicBool::new(false),
             total_duration: Mutex::new(0.0),
         }
     }
@@ -580,6 +586,9 @@ fn populate_state_from_library(
     if let Ok(mut cls) = state.clips.lock() {
         *cls = transcript.clips.clone();
     }
+    if let Ok(mut bcls) = state.base_clips.lock() {
+        *bcls = transcript.clips.clone();
+    }
     if let Ok(mut su) = state.source_url.lock() {
         *su = meta.source_url.clone();
     }
@@ -604,6 +613,7 @@ async fn start_transcription(
     url_or_path: String,
     model: String,
     language: Option<String>,
+    ignore_other_language: Option<bool>,
     run_id: Option<u64>,
 ) -> Result<StartTranscriptionResult, String> {
     let trimmed = url_or_path.trim().to_string();
@@ -687,6 +697,9 @@ async fn start_transcription(
     if let Ok(mut c) = state.clips.lock() {
         c.clear();
     }
+    if let Ok(mut bc) = state.base_clips.lock() {
+        bc.clear();
+    }
     if let Ok(mut ap) = state.audio_path.lock() {
         *ap = None;
     }
@@ -709,6 +722,10 @@ async fn start_transcription(
 
     let whisper_choice = WhisperModelChoice::from_model_name(&model);
     let language_mode = normalize_language_mode(language.as_deref());
+    let ignore_other = ignore_other_language.unwrap_or(false);
+    state
+        .ignore_other_language
+        .store(ignore_other, Ordering::SeqCst);
     if let Ok(mut sl) = state.selected_language.lock() {
         *sl = Some(language_mode.clone());
     }
@@ -999,7 +1016,7 @@ async fn start_transcription(
             return;
         }
 
-        // Stage 4: Lightweight ONNX Speaker Voiceprint Brain (runs sequentially after Whisper unloads, <= 0.4 GB VRAM)
+        // Stage 4: Lightweight ONNX Speaker Diarizer (runs sequentially after Whisper unloads, <= 0.4 GB VRAM)
         let stem = media
             .audio_path
             .file_stem()
@@ -1016,8 +1033,8 @@ async fn start_transcription(
             },
         );
         let app_sb = app.clone();
-        let speaker_brain = SpeakerBrainRunner::new();
-        match speaker_brain.analyze(
+        let speaker_diarizer = SpeakerDiarizerRunner::new();
+        match speaker_diarizer.analyze(
             &media.audio_path,
             &transcript_json_path,
             voiceprint_channel_id.as_deref(),
@@ -1041,7 +1058,7 @@ async fn start_transcription(
                     transcript_result.segments = outcome.segments;
                 }
                 AppLogger::info(format!(
-                    "Stage [Speaker Voiceprint Brain] tagged {}/{} streamer segments (provider: {}, onnx: {}).",
+                    "Stage [Speaker Diarizer] tagged {}/{} streamer segments (provider: {}, onnx: {}).",
                     outcome.streamer_segments,
                     outcome.total_segments,
                     outcome.provider,
@@ -1053,7 +1070,7 @@ async fn start_transcription(
                 return;
             }
             Err(e) => {
-                AppLogger::warn(format!("Speaker voiceprint brain skipped: {}", e));
+                AppLogger::warn(format!("Speaker diarizer skipped: {}", e));
             }
         }
 
@@ -1071,10 +1088,71 @@ async fn start_transcription(
         if let Ok(mut d) = app_state.total_duration.lock() {
             *d = total_dur;
         }
-        let generated_clips =
-            generate_clip_candidates(&transcript_result.segments, &peaks, total_dur);
+        let clip_segments = if app_state.ignore_other_language.load(Ordering::SeqCst) {
+            let base = if language_mode == "hinglish" {
+                convert_segments_to_hinglish(&transcript_result.segments)
+            } else {
+                transcript_result.segments.clone()
+            };
+            split_and_filter_segments_by_language(&base, &language_mode, true)
+        } else {
+            transcript_result.segments.clone()
+        };
+        // LLM-only transcript clip selection: analyzes transcription only (no audio peaks).
+        let mut generated_clips: Vec<ClipCandidate> = Vec::new();
+        let clip_evaluator = ClipEvaluatorRunner::new();
+        match clip_evaluator.select_clips(
+            &clip_segments,
+            total_dur,
+            &language_mode,
+            app_state.ignore_other_language.load(Ordering::SeqCst),
+            false,
+            7,
+            &[],
+            &session_cache_dir,
+            Some(&token),
+            |pct, msg| {
+                let _ = app.emit(
+                    "yttcliper://pipeline",
+                    PipelineEventPayload::WhisperStatus {
+                        run_id,
+                        progress: 98.0 + (pct * 0.02),
+                        message: msg,
+                    },
+                );
+            },
+        ) {
+            Ok(outcome) => {
+                if !outcome.skipped {
+                    AppLogger::info(format!(
+                        "Stage [Highlight Selector] picked {} clip(s) across {} transcript window(s) (provider: {}, {:.1}s).",
+                        outcome.clips.len(),
+                        outcome.window_count,
+                        outcome.provider,
+                        outcome.elapsed_secs
+                    ));
+                    generated_clips = outcome.clips;
+                } else {
+                    AppLogger::warn(format!(
+                        "Stage [Highlight Selector] skipped ({}). No auto clips generated — use AI Relook to retry.",
+                        outcome.reason.unwrap_or_else(|| "unavailable".to_string())
+                    ));
+                }
+            }
+            Err(err) => {
+                if !token.is_cancelled() {
+                    AppLogger::warn(format!(
+                        "Stage [Highlight Selector] failed ({}). No auto clips generated — use AI Relook to retry.",
+                        err
+                    ));
+                }
+            }
+        }
         if let Ok(mut c) = app_state.clips.lock() {
             *c = generated_clips.clone();
+        }
+        if let Ok(mut bc) = app_state.base_clips.lock() {
+            *bc = generated_clips.clone();
         }
 
         let total_secs = total_start.elapsed().as_secs_f64();
@@ -1251,52 +1329,323 @@ fn stop_transcription(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
     Ok(())
 }
 
-#[tauri::command]
-async fn find_more_clips(state: State<'_, AppState>) -> Result<FindMoreClipsResponse, String> {
-    if state.is_processing.load(Ordering::SeqCst) {
-        return Err("Wait for transcription to finish before finding more clips.".to_string());
-    }
+#[derive(Debug, Clone, Serialize)]
+pub struct FilteredLanguageResponse {
+    pub segments: Vec<Segment>,
+    pub clips: Vec<ClipCandidate>,
+}
 
-    let segments = state
+#[tauri::command]
+async fn filter_session_language(
+    state: State<'_, AppState>,
+    language: Option<String>,
+    ignore_other_language: bool,
+) -> Result<FilteredLanguageResponse, String> {
+    let raw_segments = state
         .segments
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
-    if segments.is_empty() {
-        return Err("No transcript loaded to analyze for more clips.".to_string());
-    }
+    let base_clips_snapshot = state
+        .base_clips
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    let current_clips_snapshot = state.clips.lock().map(|c| c.clone()).unwrap_or_default();
     let peaks = state.peaks.lock().map(|p| p.clone()).unwrap_or_default();
     let total_duration = state.total_duration.lock().map(|d| *d).unwrap_or(0.0);
-    let existing_clips = state.clips.lock().map(|c| c.clone()).unwrap_or_default();
+    let stored_lang = state.selected_language.lock().ok().and_then(|g| g.clone());
+    let mode = normalize_language_mode(language.as_deref().or(stored_lang.as_deref()));
+
+    state
+        .ignore_other_language
+        .store(ignore_other_language, Ordering::SeqCst);
+
+    let source_clips = if !base_clips_snapshot.is_empty() {
+        base_clips_snapshot
+    } else {
+        if let Ok(mut bc) = state.base_clips.lock() {
+            *bc = current_clips_snapshot.clone();
+        }
+        current_clips_snapshot
+    };
+
+    let (filtered_segments, filtered_clips) = tauri::async_runtime::spawn_blocking(move || {
+        let base_segments = if mode == "hinglish" {
+            convert_segments_to_hinglish(&raw_segments)
+        } else {
+            raw_segments
+        };
+        let filtered = split_and_filter_segments_by_language(
+            &base_segments,
+            &mode,
+            ignore_other_language,
+        );
+        let clips = if !ignore_other_language {
+            if !source_clips.is_empty() {
+                source_clips
+            } else {
+                generate_clip_candidates(&base_segments, &peaks, total_duration)
+            }
+        } else if !source_clips.is_empty() {
+            // Strictly filter existing clips instead of refilling back up to the 36-clip heuristic cap
+            filter_existing_clips_by_language(&source_clips, &base_segments, &filtered)
+        } else {
+            generate_clip_candidates(&filtered, &peaks, total_duration)
+        };
+        (filtered, clips)
+    })
+    .await
+    .map_err(|e| format!("Failed to filter transcript language: {}", e))?;
+
+    if !state.is_processing.load(Ordering::SeqCst) {
+        if let Ok(mut c) = state.clips.lock() {
+            *c = filtered_clips.clone();
+        }
+    }
+
+    Ok(FilteredLanguageResponse {
+        segments: filtered_segments,
+        clips: filtered_clips,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RerunClipEvaluatorResponse {
+    pub clips: Vec<ClipCandidate>,
+    pub provider: String,
+    pub window_count: usize,
+    pub elapsed_secs: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EvaluatorProgressPayload {
+    progress: f32,
+    message: String,
+}
+
+#[tauri::command]
+async fn rerun_clip_evaluator(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    language: Option<String>,
+    ignore_other_language: Option<bool>,
+) -> Result<RerunClipEvaluatorResponse, String> {
+    if state.is_processing.load(Ordering::SeqCst) {
+        return Err("Wait for current processing to finish before running AI Relook.".to_string());
+    }
+    let raw_segments = state
+        .segments
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    if raw_segments.is_empty() {
+        return Err("No transcript loaded for this session.".to_string());
+    }
+    let total_duration = state.total_duration.lock().map(|d| *d).unwrap_or(0.0);
+    let stored_lang = state.selected_language.lock().ok().and_then(|g| g.clone());
+    let lang_mode = normalize_language_mode(language.as_deref().or(stored_lang.as_deref()));
+    let ignore_other =
+        ignore_other_language.unwrap_or_else(|| state.ignore_other_language.load(Ordering::SeqCst));
+    let session_cache_dir = resolve_session_cache_dir();
     let session_id = state.current_session_id.lock().ok().and_then(|g| g.clone());
     let library_root = get_library_root(&state);
 
-    let (added, updated_all) = tauri::async_runtime::spawn_blocking(move || {
-        let added = find_more_clip_candidates(&segments, &peaks, total_duration, &existing_clips);
-        let mut all = existing_clips;
-        for clip in &added {
-            if !all.iter().any(|e| e.id == clip.id) {
-                all.push(clip.clone());
-            }
-        }
-        all.sort_by(|a, b| {
-            a.start_sec
-                .partial_cmp(&b.start_sec)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    a.end_sec
-                        .partial_cmp(&b.end_sec)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-        });
-        (added, all)
+    let token = Arc::new(CancellationToken::new());
+    state.is_processing.store(true, Ordering::SeqCst);
+    if let Ok(mut slot) = state.cancel_token.lock() {
+        *slot = Some(token.clone());
+    }
+    let token_worker = token.clone();
+    let app_cb = app.clone();
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let clip_segments = if ignore_other {
+            let base = if lang_mode == "hinglish" {
+                convert_segments_to_hinglish(&raw_segments)
+            } else {
+                raw_segments
+            };
+            split_and_filter_segments_by_language(&base, &lang_mode, true)
+        } else {
+            raw_segments
+        };
+        let runner = ClipEvaluatorRunner::new();
+        runner.select_clips(
+            &clip_segments,
+            total_duration,
+            &lang_mode,
+            ignore_other,
+            false,
+            7,
+            &[],
+            &session_cache_dir,
+            Some(&token_worker),
+            move |pct, msg| {
+                let _ = app_cb.emit(
+                    "yttcliper://evaluator",
+                    EvaluatorProgressPayload {
+                        progress: pct,
+                        message: msg,
+                    },
+                );
+            },
+        )
     })
     .await
-    .map_err(|e| format!("Failed to analyze script for more clips: {}", e))?;
+    .map_err(|e| format!("AI Relook task failed: {}", e));
+
+    state.is_processing.store(false, Ordering::SeqCst);
+    if let Ok(mut slot) = state.cancel_token.lock() {
+        *slot = None;
+    }
+
+    let outcome = result??;
+    if outcome.skipped {
+        return Err(format!(
+            "Highlight selector skipped ({}).",
+            outcome.reason.unwrap_or_else(|| "unavailable".to_string())
+        ));
+    }
+
+    if let Ok(mut c) = state.clips.lock() {
+        *c = outcome.clips.clone();
+    }
+    if let Ok(mut bc) = state.base_clips.lock() {
+        *bc = outcome.clips.clone();
+    }
+    if let Some(sid) = session_id {
+        if let Err(e) = update_session_clips(&library_root, &sid, &outcome.clips) {
+            AppLogger::warn(format!("Could not persist AI Relook clips: {}", e));
+        }
+    }
+    AppLogger::info(format!(
+        "AI Relook picked {} clip(s) across {} transcript window(s) (provider: {}, {:.1}s).",
+        outcome.clips.len(),
+        outcome.window_count,
+        outcome.provider,
+        outcome.elapsed_secs
+    ));
+
+    Ok(RerunClipEvaluatorResponse {
+        clips: outcome.clips,
+        provider: outcome.provider,
+        window_count: outcome.window_count,
+        elapsed_secs: outcome.elapsed_secs,
+    })
+}
+
+#[tauri::command]
+async fn find_more_clips(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<FindMoreClipsResponse, String> {
+    if state.is_processing.load(Ordering::SeqCst) {
+        return Err("Wait for current processing to finish before finding more clips.".to_string());
+    }
+
+    let raw_segments = state
+        .segments
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    if raw_segments.is_empty() {
+        return Err("No transcript loaded to analyze for more clips.".to_string());
+    }
+    let ignore_other = state.ignore_other_language.load(Ordering::SeqCst);
+    let stored_lang = state.selected_language.lock().ok().and_then(|g| g.clone());
+    let lang_mode = normalize_language_mode(stored_lang.as_deref());
+    let total_duration = state.total_duration.lock().map(|d| *d).unwrap_or(0.0);
+    let existing_clips = state.clips.lock().map(|c| c.clone()).unwrap_or_default();
+    let exclude_ranges: Vec<(f64, f64)> = existing_clips
+        .iter()
+        .map(|c| (c.start_sec, c.end_sec))
+        .collect();
+    let session_cache_dir = resolve_session_cache_dir();
+    let session_id = state.current_session_id.lock().ok().and_then(|g| g.clone());
+    let library_root = get_library_root(&state);
+
+    let token = Arc::new(CancellationToken::new());
+    state.is_processing.store(true, Ordering::SeqCst);
+    if let Ok(mut slot) = state.cancel_token.lock() {
+        *slot = Some(token.clone());
+    }
+    let token_worker = token.clone();
+    let app_cb = app.clone();
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let clip_segments = if ignore_other {
+            let base = if lang_mode == "hinglish" {
+                convert_segments_to_hinglish(&raw_segments)
+            } else {
+                raw_segments
+            };
+            split_and_filter_segments_by_language(&base, &lang_mode, true)
+        } else {
+            raw_segments
+        };
+        let runner = ClipEvaluatorRunner::new();
+        runner.select_clips(
+            &clip_segments,
+            total_duration,
+            &lang_mode,
+            ignore_other,
+            false,
+            6,
+            &exclude_ranges,
+            &session_cache_dir,
+            Some(&token_worker),
+            move |pct, msg| {
+                let _ = app_cb.emit(
+                    "yttcliper://evaluator",
+                    EvaluatorProgressPayload {
+                        progress: pct,
+                        message: msg,
+                    },
+                );
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Failed to run LLM for more clips: {}", e));
+
+    state.is_processing.store(false, Ordering::SeqCst);
+    if let Ok(mut slot) = state.cancel_token.lock() {
+        *slot = None;
+    }
+
+    let outcome = result??;
+    if outcome.skipped {
+        return Err(format!(
+            "Highlight selector skipped ({}).",
+            outcome.reason.unwrap_or_else(|| "unavailable".to_string())
+        ));
+    }
+
+    let added = outcome.clips;
+    let mut updated_all = existing_clips;
+    for clip in &added {
+        if !updated_all.iter().any(|e| e.id == clip.id) {
+            updated_all.push(clip.clone());
+        }
+    }
+    updated_all.sort_by(|a, b| {
+        a.start_sec
+            .partial_cmp(&b.start_sec)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a.end_sec
+                    .partial_cmp(&b.end_sec)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
 
     if !added.is_empty() {
         if let Ok(mut c) = state.clips.lock() {
             *c = updated_all.clone();
+        }
+        if let Ok(mut bc) = state.base_clips.lock() {
+            *bc = updated_all.clone();
         }
         if let Some(sid) = session_id {
             if let Err(e) = update_session_clips(&library_root, &sid, &updated_all) {
@@ -1304,9 +1653,11 @@ async fn find_more_clips(state: State<'_, AppState>) -> Result<FindMoreClipsResp
             }
         }
         AppLogger::info(format!(
-            "Script analyzer discovered {} additional clip(s) (total: {}).",
+            "Find More Clips (LLM) discovered {} additional clip(s) (total: {}, provider: {}, {:.1}s).",
             added.len(),
-            updated_all.len()
+            updated_all.len(),
+            outcome.provider,
+            outcome.elapsed_secs
         ));
     }
 
@@ -1364,6 +1715,7 @@ async fn reprocess_clips_audio(
     state: State<'_, AppState>,
     model: String,
     language: Option<String>,
+    ignore_other_language: Option<bool>,
     run_id: Option<u64>,
 ) -> Result<u64, String> {
     if state.is_processing.load(Ordering::SeqCst) {
@@ -1423,6 +1775,9 @@ async fn reprocess_clips_audio(
     if let Ok(mut c) = state.clips.lock() {
         c.clear();
     }
+    if let Ok(mut bc) = state.base_clips.lock() {
+        bc.clear();
+    }
     if let Ok(mut lang) = state.detected_language.lock() {
         *lang = None;
     }
@@ -1432,6 +1787,11 @@ async fn reprocess_clips_audio(
 
     let whisper_choice = WhisperModelChoice::from_model_name(&model);
     let language_mode = normalize_language_mode(language.as_deref());
+    if let Some(ignore_val) = ignore_other_language {
+        state
+            .ignore_other_language
+            .store(ignore_val, Ordering::SeqCst);
+    }
     if let Ok(mut sl) = state.selected_language.lock() {
         *sl = Some(language_mode.clone());
     }
@@ -1623,8 +1983,8 @@ async fn reprocess_clips_audio(
         let transcript_json_path = session_cache_dir.join(format!("{}_transcript.json", stem));
         let voiceprints_dir = resolve_voiceprints_dir(&library_root);
         let app_sb = app.clone();
-        let speaker_brain = SpeakerBrainRunner::new();
-        match speaker_brain.analyze(
+        let speaker_diarizer = SpeakerDiarizerRunner::new();
+        match speaker_diarizer.analyze(
             &audio_path,
             &transcript_json_path,
             voiceprint_channel_id.as_deref(),
@@ -1648,7 +2008,7 @@ async fn reprocess_clips_audio(
                     transcript_result.segments = outcome.segments;
                 }
                 AppLogger::info(format!(
-                    "Speaker Voiceprint Brain tagged {}/{} streamer segments (provider: {}).",
+                    "Speaker Diarizer tagged {}/{} streamer segments (provider: {}).",
                     outcome.streamer_segments, outcome.total_segments, outcome.provider
                 ));
             }
@@ -1657,7 +2017,7 @@ async fn reprocess_clips_audio(
                 return;
             }
             Err(e) => {
-                AppLogger::warn(format!("Speaker voiceprint brain skipped during reprocess: {}", e));
+                AppLogger::warn(format!("Speaker diarizer skipped during reprocess: {}", e));
             }
         }
 
@@ -1675,10 +2035,71 @@ async fn reprocess_clips_audio(
         if let Ok(mut d) = app_state.total_duration.lock() {
             *d = total_dur;
         }
-        let generated_clips =
-            generate_clip_candidates(&transcript_result.segments, &peaks, total_dur);
+        let clip_segments = if app_state.ignore_other_language.load(Ordering::SeqCst) {
+            let base = if language_mode == "hinglish" {
+                convert_segments_to_hinglish(&transcript_result.segments)
+            } else {
+                transcript_result.segments.clone()
+            };
+            split_and_filter_segments_by_language(&base, &language_mode, true)
+        } else {
+            transcript_result.segments.clone()
+        };
+        // LLM-only transcript clip selection: analyzes transcription only (no audio peaks).
+        let mut generated_clips: Vec<ClipCandidate> = Vec::new();
+        let clip_evaluator = ClipEvaluatorRunner::new();
+        match clip_evaluator.select_clips(
+            &clip_segments,
+            total_dur,
+            &language_mode,
+            app_state.ignore_other_language.load(Ordering::SeqCst),
+            false,
+            7,
+            &[],
+            &session_cache_dir,
+            Some(&token),
+            |pct, msg| {
+                let _ = app.emit(
+                    "yttcliper://pipeline",
+                    PipelineEventPayload::WhisperStatus {
+                        run_id,
+                        progress: 98.0 + (pct * 0.02),
+                        message: msg,
+                    },
+                );
+            },
+        ) {
+            Ok(outcome) => {
+                if !outcome.skipped {
+                    AppLogger::info(format!(
+                        "Stage [Highlight Selector] picked {} clip(s) across {} transcript window(s) (provider: {}, {:.1}s).",
+                        outcome.clips.len(),
+                        outcome.window_count,
+                        outcome.provider,
+                        outcome.elapsed_secs
+                    ));
+                    generated_clips = outcome.clips;
+                } else {
+                    AppLogger::warn(format!(
+                        "Stage [Highlight Selector] skipped ({}). No auto clips generated — use AI Relook to retry.",
+                        outcome.reason.unwrap_or_else(|| "unavailable".to_string())
+                    ));
+                }
+            }
+            Err(err) => {
+                if !token.is_cancelled() {
+                    AppLogger::warn(format!(
+                        "Stage [Highlight Selector] failed ({}). No auto clips generated — use AI Relook to retry.",
+                        err
+                    ));
+                }
+            }
+        }
         if let Ok(mut c) = app_state.clips.lock() {
             *c = generated_clips.clone();
+        }
+        if let Ok(mut bc) = app_state.base_clips.lock() {
+            *bc = generated_clips.clone();
         }
 
         let total_secs = total_start.elapsed().as_secs_f64();
@@ -2071,6 +2492,9 @@ fn unload_session(state: State<'_, AppState>) -> Result<(), String> {
     }
     if let Ok(mut cls) = state.clips.lock() {
         cls.clear();
+    }
+    if let Ok(mut bcls) = state.base_clips.lock() {
+        bcls.clear();
     }
     if let Ok(mut vt) = state.video_title.lock() {
         vt.clear();
@@ -2756,6 +3180,8 @@ pub fn run() {
             start_transcription,
             stop_transcription,
             find_more_clips,
+            rerun_clip_evaluator,
+            filter_session_language,
             delete_auto_clips,
             reprocess_clips_audio,
             attach_custom_media_source,

@@ -1,8 +1,7 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   Check,
   Clapperboard,
-  Clock,
   ExternalLink,
   Loader2,
   Pause,
@@ -67,6 +66,47 @@ function formatTrimOffset(delta: number): string {
   const rounded = Math.round(delta);
   return rounded >= 0 ? `+${rounded}s` : `${rounded}s`;
 }
+
+function parseCustomTrimSeconds(raw: string): number | null {
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return null;
+  if (clean.includes(":")) {
+    const parts = clean.split(":").map((p) => p.trim());
+    if (parts.length === 2) {
+      const m = Number(parts[0]);
+      const s = Number(parts[1]);
+      if (Number.isFinite(m) && Number.isFinite(s) && m >= 0 && s >= 0) {
+        const total = m * 60 + s;
+        return total > 0 ? total : null;
+      }
+    } else if (parts.length === 3) {
+      const h = Number(parts[0]);
+      const m = Number(parts[1]);
+      const s = Number(parts[2]);
+      if (
+        Number.isFinite(h) &&
+        Number.isFinite(m) &&
+        Number.isFinite(s) &&
+        h >= 0 &&
+        m >= 0 &&
+        s >= 0
+      ) {
+        const total = h * 3600 + m * 60 + s;
+        return total > 0 ? total : null;
+      }
+    }
+    return null;
+  }
+  const suffixMatch = clean.match(/^(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins)?$/);
+  if (!suffixMatch) return null;
+  const val = Number(suffixMatch[1]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const unit = suffixMatch[2];
+  const mult = unit === "m" || unit === "min" || unit === "mins" ? 60 : 1;
+  return Math.round(val * mult);
+}
+
+const TRIM_PRESET_STEPS = [-30, -10, -5, 5, 10, 30];
 
 interface ClipCardProps {
   clip: ClipCandidate;
@@ -146,6 +186,9 @@ export function ClipCard({
   const isTrimmed = edit.startDelta !== 0 || edit.endDelta !== 0;
   const burnCaptions = edit.burnCaptions ?? false;
 
+  const [customStartInput, setCustomStartInput] = useState("");
+  const [customEndInput, setCustomEndInput] = useState("");
+
   const minStartDelta = Math.round(-clip.start_sec);
   const maxStartDelta = Math.max(
     minStartDelta,
@@ -153,21 +196,6 @@ export function ClipCard({
   );
   const clampStartOffset = (nextRaw: number): number =>
     Math.max(minStartDelta, Math.min(maxStartDelta, Math.round(nextRaw)));
-
-  const startMin = Math.max(
-    minStartDelta,
-    Math.min(-60, Math.floor((edit.startDelta - 30) / 60) * 60)
-  );
-  const startMaxRaw = Math.min(
-    maxStartDelta,
-    Math.max(60, Math.ceil((edit.startDelta + 30) / 60) * 60)
-  );
-  const startMax = Math.max(startMin + 1, startMaxRaw);
-  const startClampedVal = clampStartOffset(edit.startDelta);
-  const startSliderPct = Math.min(
-    100,
-    Math.max(0, ((startClampedVal - startMin) / Math.max(1, startMax - startMin)) * 100)
-  );
 
   const minEndDelta = Math.min(
     0,
@@ -180,24 +208,15 @@ export function ClipCard({
   const clampEndOffset = (nextRaw: number): number =>
     Math.max(minEndDelta, Math.min(maxEndDelta, Math.round(nextRaw)));
 
-  const endMin = Math.max(
-    minEndDelta,
-    Math.min(-60, Math.floor((edit.endDelta - 30) / 60) * 60)
-  );
-  const endMaxRaw = Math.min(
-    maxEndDelta,
-    Math.max(60, Math.ceil((edit.endDelta + 30) / 60) * 60)
-  );
-  const endMax = Math.max(endMin + 1, endMaxRaw);
-  const endClampedVal = clampEndOffset(edit.endDelta);
-  const endSliderPct = Math.min(
-    100,
-    Math.max(0, ((endClampedVal - endMin) / Math.max(1, endMax - endMin)) * 100)
-  );
-
-  const extendEndBy = (extraSecs: number) => {
-    const nextEnd = clampEndOffset(edit.endDelta + extraSecs);
-    onUpdateEdit(clip.id, { endDelta: nextEnd });
+  const applyCustomTrim = (target: "start" | "end", sign: 1 | -1) => {
+    const raw = target === "start" ? customStartInput : customEndInput;
+    const secs = parseCustomTrimSeconds(raw);
+    if (secs === null) return;
+    if (target === "start") {
+      onUpdateEdit(clip.id, { startDelta: clampStartOffset(edit.startDelta + sign * secs) });
+    } else {
+      onUpdateEdit(clip.id, { endDelta: clampEndOffset(edit.endDelta + sign * secs) });
+    }
   };
 
   return (
@@ -272,6 +291,21 @@ export function ClipCard({
               {clip.title}
             </h3>
           )}
+
+          {(clip.ai_score !== undefined && clip.ai_score !== null) || clip.ai_reason ? (
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              {clip.ai_score !== undefined && clip.ai_score !== null && (
+                <span className="rounded-full border border-cyan-400/35 bg-cyan-400/12 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-cyan-200">
+                  Score {clip.ai_score}/10
+                </span>
+              )}
+              {clip.ai_reason && (
+                <span className="truncate text-xs text-zinc-400" title={clip.ai_reason}>
+                  {clip.ai_reason}
+                </span>
+              )}
+            </div>
+          ) : null}
         </div>
 
         {/* Audio Transport Block */}
@@ -352,7 +386,7 @@ export function ClipCard({
           </div>
         )}
 
-        {/* Spacious Stacked Start & End Trim Controls + Quick Extra Time */}
+        {/* Stacked Start & End Trim Controls (Presets + Custom Add/Remove) */}
         <div className="space-y-4 rounded-2xl border border-white/[0.08] bg-black/30 p-5">
           <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
             <span className="inline-flex items-center gap-2 text-sm font-medium text-zinc-200">
@@ -362,144 +396,140 @@ export function ClipCard({
               </span>
             </span>
 
-            <span className="rounded-full bg-white/[0.1] px-3.5 py-1 text-xs font-semibold text-white">
-              {formatSeconds(durationSec)} ({durationSec.toFixed(1)}s)
-            </span>
+            <div className="flex items-center gap-2">
+              {isTrimmed && (
+                <button
+                  type="button"
+                  onClick={() => onUpdateEdit(clip.id, { startDelta: 0, endDelta: 0 })}
+                  className="h-6 rounded-full border border-white/[0.12] bg-black/30 px-2.5 text-[11px] font-medium text-zinc-300 transition-colors hover:border-white/25 hover:text-white"
+                >
+                  Reset
+                </button>
+              )}
+              <span className="rounded-full bg-white/[0.1] px-3.5 py-1 text-xs font-semibold text-white">
+                {formatSeconds(durationSec)} ({durationSec.toFixed(1)}s)
+              </span>
+            </div>
           </div>
 
           <div className="space-y-3.5">
-            {/* Start Trim Row (Unlimited Media Bounds) */}
-            <div className="space-y-1.5">
+            {/* Start Trim Row (Preset Buttons + Custom Add/Remove) */}
+            <div className="space-y-2">
               <div className="flex items-center justify-between text-xs tabular-nums">
                 <span className="font-medium text-zinc-300">Start Trim</span>
                 <span className="rounded-full border border-white/[0.1] bg-white/[0.05] px-2.5 py-0.5 text-[11px] font-semibold text-white">
                   {formatTrimOffset(edit.startDelta)}
                 </span>
               </div>
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateEdit(clip.id, { startDelta: clampStartOffset(edit.startDelta - 5) })
-                  }
-                  className="h-7 shrink-0 rounded-full border border-white/[0.12] bg-white/[0.05] px-2.5 text-[11px] font-medium tabular-nums text-zinc-300 transition-colors hover:border-white/25 hover:text-white"
-                >
-                  -5s
-                </button>
-                <input
-                  type="range"
-                  min={startMin}
-                  max={startMax}
-                  step={1}
-                  value={startClampedVal}
-                  onChange={(e) =>
-                    onUpdateEdit(clip.id, {
-                      startDelta: clampStartOffset(parseFloat(e.target.value)),
-                    })
-                  }
-                  aria-label="Start trim slider"
-                  style={{
-                    background: `linear-gradient(to right, #ffffff ${startSliderPct}%, rgba(255,255,255,0.2) ${startSliderPct}%)`,
-                  }}
-                  className="mono-slider-lg h-2.5 flex-1 rounded-full"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateEdit(clip.id, { startDelta: clampStartOffset(edit.startDelta + 5) })
-                  }
-                  className="h-7 shrink-0 rounded-full border border-white/[0.12] bg-white/[0.05] px-2.5 text-[11px] font-medium tabular-nums text-zinc-300 transition-colors hover:border-white/25 hover:text-white"
-                >
-                  +5s
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {TRIM_PRESET_STEPS.map((step) => (
+                    <button
+                      key={`start-${step}`}
+                      type="button"
+                      onClick={() =>
+                        onUpdateEdit(clip.id, { startDelta: clampStartOffset(edit.startDelta + step) })
+                      }
+                      className="h-7 shrink-0 rounded-full border border-white/[0.12] bg-white/[0.05] px-2.5 font-mono text-[11px] font-medium tabular-nums text-zinc-200 transition-colors hover:border-white/25 hover:bg-white/[0.12] hover:text-white"
+                    >
+                      {step > 0 ? `+${step}s` : `${step}s`}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={customStartInput}
+                    onChange={(e) => setCustomStartInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        applyCustomTrim("start", 1);
+                      }
+                    }}
+                    placeholder="e.g. 15 or 1:30"
+                    aria-label="Custom start trim seconds"
+                    className="h-7 w-28 rounded-full border border-white/[0.12] bg-black/40 px-2.5 font-mono text-[11px] text-[#F5F5FA] placeholder:text-zinc-500 focus:border-white/30 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={parseCustomTrimSeconds(customStartInput) === null}
+                    onClick={() => applyCustomTrim("start", -1)}
+                    title="Subtract custom time from Start"
+                    className="h-7 rounded-full border border-white/[0.12] bg-white/[0.06] px-2.5 font-mono text-[11px] font-semibold text-zinc-200 transition-colors hover:border-white/30 hover:bg-white/[0.14] hover:text-white disabled:opacity-40 disabled:pointer-events-none"
+                  >
+                    -
+                  </button>
+                  <button
+                    type="button"
+                    disabled={parseCustomTrimSeconds(customStartInput) === null}
+                    onClick={() => applyCustomTrim("start", 1)}
+                    title="Add custom time to Start"
+                    className="h-7 rounded-full border border-white/[0.12] bg-white/[0.06] px-2.5 font-mono text-[11px] font-semibold text-zinc-200 transition-colors hover:border-white/30 hover:bg-white/[0.14] hover:text-white disabled:opacity-40 disabled:pointer-events-none"
+                  >
+                    +
+                  </button>
+                </div>
               </div>
             </div>
 
-            {/* End Trim Row (Unlimited Media Bounds) */}
-            <div className="space-y-1.5">
+            {/* End Trim Row (Preset Buttons + Custom Add/Remove) */}
+            <div className="space-y-2 border-t border-white/[0.05] pt-3">
               <div className="flex items-center justify-between text-xs tabular-nums">
                 <span className="font-medium text-zinc-300">End Trim</span>
                 <span className="rounded-full border border-white/[0.1] bg-white/[0.05] px-2.5 py-0.5 text-[11px] font-semibold text-white">
                   {formatTrimOffset(edit.endDelta)}
                 </span>
               </div>
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateEdit(clip.id, { endDelta: clampEndOffset(edit.endDelta - 5) })
-                  }
-                  className="h-7 shrink-0 rounded-full border border-white/[0.12] bg-white/[0.05] px-2.5 text-[11px] font-medium tabular-nums text-zinc-300 transition-colors hover:border-white/25 hover:text-white"
-                >
-                  -5s
-                </button>
-                <input
-                  type="range"
-                  min={endMin}
-                  max={endMax}
-                  step={1}
-                  value={endClampedVal}
-                  onChange={(e) =>
-                    onUpdateEdit(clip.id, {
-                      endDelta: clampEndOffset(parseFloat(e.target.value)),
-                    })
-                  }
-                  aria-label="End trim slider"
-                  style={{
-                    background: `linear-gradient(to right, #ffffff ${endSliderPct}%, rgba(255,255,255,0.2) ${endSliderPct}%)`,
-                  }}
-                  className="mono-slider-lg h-2.5 flex-1 rounded-full"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateEdit(clip.id, { endDelta: clampEndOffset(edit.endDelta + 5) })
-                  }
-                  className="h-7 shrink-0 rounded-full border border-white/[0.12] bg-white/[0.05] px-2.5 text-[11px] font-medium tabular-nums text-zinc-300 transition-colors hover:border-white/25 hover:text-white"
-                >
-                  +5s
-                </button>
-              </div>
-            </div>
-
-            {/* Add Extra Time Preset Row */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.07] pt-3">
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300">
-                <Clock className="h-3.5 w-3.5 text-zinc-400" />
-                <span>Add Extra Time</span>
-              </span>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => extendEndBy(30)}
-                  className="h-7 rounded-full border border-white/[0.12] bg-white/[0.06] px-3 font-mono text-[11px] font-semibold text-zinc-200 transition-colors hover:border-white/30 hover:bg-white/[0.14] hover:text-white"
-                >
-                  +30s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => extendEndBy(60)}
-                  className="h-7 rounded-full border border-white/[0.12] bg-white/[0.06] px-3 font-mono text-[11px] font-semibold text-zinc-200 transition-colors hover:border-white/30 hover:bg-white/[0.14] hover:text-white"
-                >
-                  +1m
-                </button>
-                <button
-                  type="button"
-                  onClick={() => extendEndBy(120)}
-                  className="h-7 rounded-full border border-white/[0.12] bg-white/[0.06] px-3 font-mono text-[11px] font-semibold text-zinc-200 transition-colors hover:border-white/30 hover:bg-white/[0.14] hover:text-white"
-                >
-                  +2m
-                </button>
-                {isTrimmed && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {TRIM_PRESET_STEPS.map((step) => (
+                    <button
+                      key={`end-${step}`}
+                      type="button"
+                      onClick={() =>
+                        onUpdateEdit(clip.id, { endDelta: clampEndOffset(edit.endDelta + step) })
+                      }
+                      className="h-7 shrink-0 rounded-full border border-white/[0.12] bg-white/[0.05] px-2.5 font-mono text-[11px] font-medium tabular-nums text-zinc-200 transition-colors hover:border-white/25 hover:bg-white/[0.12] hover:text-white"
+                    >
+                      {step > 0 ? `+${step}s` : `${step}s`}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={customEndInput}
+                    onChange={(e) => setCustomEndInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        applyCustomTrim("end", 1);
+                      }
+                    }}
+                    placeholder="e.g. 15 or 1:30"
+                    aria-label="Custom end trim seconds"
+                    className="h-7 w-28 rounded-full border border-white/[0.12] bg-black/40 px-2.5 font-mono text-[11px] text-[#F5F5FA] placeholder:text-zinc-500 focus:border-white/30 focus:outline-none"
+                  />
                   <button
                     type="button"
-                    onClick={() => onUpdateEdit(clip.id, { startDelta: 0, endDelta: 0 })}
-                    className="ml-1 h-7 rounded-full border border-white/[0.1] bg-black/30 px-3 text-[11px] font-medium text-zinc-300 transition-colors hover:border-white/25 hover:text-white"
+                    disabled={parseCustomTrimSeconds(customEndInput) === null}
+                    onClick={() => applyCustomTrim("end", -1)}
+                    title="Subtract custom time from End"
+                    className="h-7 rounded-full border border-white/[0.12] bg-white/[0.06] px-2.5 font-mono text-[11px] font-semibold text-zinc-200 transition-colors hover:border-white/30 hover:bg-white/[0.14] hover:text-white disabled:opacity-40 disabled:pointer-events-none"
                   >
-                    Reset
+                    -
                   </button>
-                )}
+                  <button
+                    type="button"
+                    disabled={parseCustomTrimSeconds(customEndInput) === null}
+                    onClick={() => applyCustomTrim("end", 1)}
+                    title="Add custom time to End"
+                    className="h-7 rounded-full border border-white/[0.12] bg-white/[0.06] px-2.5 font-mono text-[11px] font-semibold text-zinc-200 transition-colors hover:border-white/30 hover:bg-white/[0.14] hover:text-white disabled:opacity-40 disabled:pointer-events-none"
+                  >
+                    +
+                  </button>
+                </div>
               </div>
             </div>
           </div>

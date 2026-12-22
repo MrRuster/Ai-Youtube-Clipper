@@ -54,6 +54,9 @@ interface AutoClipsViewProps {
   audioPositionSecs: number;
   exportingClipIds: Set<string>;
   findingMoreClips: boolean;
+  relookingClips: boolean;
+  relookProgress: number;
+  relookStatus: string;
   clipsExhausted: boolean;
   reviewedClipIds: Set<string>;
   newlyAddedClipIds: Set<string>;
@@ -61,6 +64,7 @@ interface AutoClipsViewProps {
   onUpdateClipEdit: (clipId: string, patch: Partial<ClipTrimEdit>) => void;
   onToggleReviewedClip: (clipId: string) => void;
   onFindMoreClips: () => void;
+  onAiRelook: () => void;
   onReprocessAudio: () => void;
   onStopProcessing: () => void;
   onDeleteClips: (clipIds: string[]) => void;
@@ -102,6 +106,9 @@ export function AutoClipsView({
   audioPositionSecs,
   exportingClipIds,
   findingMoreClips,
+  relookingClips,
+  relookProgress,
+  relookStatus,
   clipsExhausted,
   reviewedClipIds,
   newlyAddedClipIds,
@@ -109,6 +116,7 @@ export function AutoClipsView({
   onUpdateClipEdit,
   onToggleReviewedClip,
   onFindMoreClips,
+  onAiRelook,
   onReprocessAudio,
   onStopProcessing,
   onDeleteClips,
@@ -270,18 +278,22 @@ export function AutoClipsView({
   );
 
   const renderProcessingBanner = () =>
-    isProcessing ? (
+    isProcessing || relookingClips || findingMoreClips ? (
       <div className="rounded-3xl glass-panel p-4 shadow-glass">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
             <Loader2 className="h-4 w-4 shrink-0 animate-spin text-white" />
             <span className="truncate text-xs font-semibold text-[#F5F5FA]">
-              {phaseLabel || "Reprocessing Audio"}
+              {relookingClips
+                ? "AI Relook (LLM Clip Selection)"
+                : findingMoreClips
+                  ? "Finding More Clips (LLM)"
+                  : phaseLabel || "Reprocessing Audio"}
             </span>
           </div>
           <div className="flex items-center gap-2.5 shrink-0">
             <span className="font-mono text-xs font-semibold text-white">
-              {Math.min(100, Math.max(0, progressPct)).toFixed(1)}%
+              {Math.min(100, Math.max(0, relookingClips || findingMoreClips ? relookProgress : progressPct)).toFixed(1)}%
             </span>
             <button
               type="button"
@@ -293,13 +305,15 @@ export function AutoClipsView({
             </button>
           </div>
         </div>
-        {statusText && (
-          <p className="mt-1.5 truncate text-[11px] text-zinc-300">{statusText}</p>
+        {(relookingClips || findingMoreClips ? relookStatus : statusText) && (
+          <p className="mt-1.5 truncate text-[11px] text-zinc-300">
+            {relookingClips || findingMoreClips ? relookStatus : statusText}
+          </p>
         )}
         <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
           <div
             className="h-full rounded-full bg-white transition-[width] duration-200"
-            style={{ width: `${Math.max(2, Math.min(100, progressPct))}%` }}
+            style={{ width: `${Math.max(2, Math.min(100, relookingClips || findingMoreClips ? relookProgress : progressPct))}%` }}
           />
         </div>
       </div>
@@ -314,19 +328,21 @@ export function AutoClipsView({
   if (clips.length === 0) {
     return (
       <div className="flex flex-1 min-h-[calc(100vh-6rem)] w-full flex-col">
-        {isProcessing && <div className={wideClearance}>{renderProcessingBanner()}</div>}
+        {(isProcessing || relookingClips) && <div className={wideClearance}>{renderProcessingBanner()}</div>}
         <div
           className={`flex flex-1 w-full items-center justify-center ${centeredEmptyClearance}`}
         >
           <div className="mx-auto flex w-full max-w-xl flex-col items-center justify-center rounded-3xl glass-panel px-8 py-14 text-center shadow-glass">
-          {isProcessing ? (
+          {isProcessing || relookingClips ? (
             <>
               <Loader2 className="h-8 w-8 animate-spin text-cyan-300" />
               <h3 className="mt-4 text-base font-semibold text-[#F5F5FA]">
-                Analyzing Script &amp; Key Moments...
+                {relookingClips ? "Selecting Auto Clips with Local LLM..." : "Analyzing Script & Key Moments..."}
               </h3>
               <p className="mt-1.5 max-w-md text-xs text-zinc-300">
-                Transcript flow, hooks, story arcs, and audio energy combine automatically once transcription completes.
+                {relookingClips
+                  ? "Scanning the loaded transcript window by window (text only, no audio) with Gemma 4 E4B on GPU."
+                  : "Transcript flow, hooks, story arcs, and audio energy combine automatically once transcription completes."}
               </p>
             </>
           ) : hasTranscript ? (
@@ -334,19 +350,32 @@ export function AutoClipsView({
               <Clapperboard className="h-8 w-8 text-indigo-300" />
               <h3 className="mt-3 text-base font-semibold text-[#F5F5FA]">No Clips Generated Yet</h3>
               <p className="mt-1.5 max-w-md text-xs text-zinc-300">
-                Scan the transcript script to discover clips, or pick your own moments in Custom Clips.
+                Run AI Relook so the local GPU LLM selects clips directly from the transcript, or pick your own in Custom Clips.
               </p>
               <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
                 <button
                   type="button"
-                  disabled={findingMoreClips}
-                  onClick={onFindMoreClips}
+                  disabled={relookingClips}
+                  onClick={onAiRelook}
                   className="inline-flex items-center gap-2 rounded-full studio-accent-pill px-5 py-2 text-xs font-semibold text-white shadow-[0_0_24px_-6px_rgba(236,72,153,0.7)] transition-transform hover:scale-[1.02] disabled:opacity-50"
+                >
+                  {relookingClips ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  <span>{relookingClips ? "AI Relooking..." : "AI Relook"}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={findingMoreClips || relookingClips}
+                  onClick={onFindMoreClips}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-400/15 px-4 py-2 text-xs font-semibold text-cyan-100 transition-colors hover:bg-cyan-400/25 disabled:opacity-50"
                 >
                   {findingMoreClips ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <Sparkles className="h-3.5 w-3.5" />
+                    <PlusCircle className="h-3.5 w-3.5" />
                   )}
                   <span>{findingMoreClips ? "Scanning Script..." : "Find Clips from Script"}</span>
                 </button>
@@ -451,16 +480,33 @@ export function AutoClipsView({
           )}
         </div>
 
-        {/* Center Zone: Visually Centered Find More Clips */}
-        <div className="mx-auto flex shrink-0 items-center justify-center">
+        {/* Center Zone: AI Relook + Find More Clips */}
+        <div className="mx-auto flex shrink-0 items-center justify-center gap-2">
           <button
             type="button"
-            disabled={isProcessing || findingMoreClips || clipsExhausted || !hasTranscript}
+            disabled={isProcessing || relookingClips || !hasTranscript}
+            onClick={onAiRelook}
+            title="Re-run the local GPU LLM (Gemma 4 E4B Q4_K_M via CUDA llama.cpp) on the transcript only to re-pick all auto clips"
+            className={`inline-flex ${pillHeight} shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full studio-accent-pill font-semibold text-white shadow-sm transition-all hover:brightness-110 disabled:opacity-45 disabled:pointer-events-none ${
+              isCompactNav ? "px-3.5 text-[13px]" : "px-5 text-sm"
+            }`}
+          >
+            {relookingClips ? (
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+            ) : (
+              <Sparkles className="h-4 w-4 shrink-0" />
+            )}
+            <span>{relookingClips ? "AI Relooking..." : "AI Relook"}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isProcessing || relookingClips || findingMoreClips || clipsExhausted || !hasTranscript}
             onClick={onFindMoreClips}
             title={
               clipsExhausted
                 ? "No more strong clip moments found in this video"
-                : "Analyze remaining script sections for additional strong clips"
+                : "Run the local GPU LLM (Gemma 4 E4B) to find additional distinct moments not already selected"
             }
             className={`inline-flex ${pillHeight} shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-cyan-400/40 bg-cyan-400/15 font-semibold text-cyan-100 shadow-sm transition-all hover:bg-cyan-400/25 disabled:opacity-45 disabled:pointer-events-none ${
               isCompactNav ? "px-4 text-[13px]" : "px-6 text-sm"

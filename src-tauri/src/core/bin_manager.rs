@@ -22,7 +22,7 @@ const BTBN_FFMPEG_RELEASES_API: &str =
     "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest";
 const YTDLP_DIRECT_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-const SETUP_USER_AGENT: &str = "AIYouTubeCliper/0.4.0";
+const SETUP_USER_AGENT: &str = "AIYouTubeCliper/0.5.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ToolsSetupProgressPayload {
@@ -299,71 +299,149 @@ fn verify_python_executable(candidate: &Path) -> Option<PathBuf> {
     Some(resolved_path)
 }
 
-/// Discovers a usable base Python 3 interpreter on the host (excluding Windows Store aliases).
-pub fn resolve_system_python() -> Option<PathBuf> {
-    if let Some(raw_path) = std::env::var_os("PATH") {
-        for entry in std::env::split_paths(&raw_path) {
-            let candidate = entry.join(python_exe_name());
-            if candidate.is_file() && !is_windows_apps_stub(&candidate) {
-                if let Some(verified) = verify_python_executable(&candidate) {
-                    return Some(verified);
-                }
+static CACHED_SYSTEM_PYTHON: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn score_python_executable(python_exe: &Path) -> u32 {
+    let mut cmd = Command::new(python_exe);
+    let probe_script = concat!(
+        "import importlib.util as u\n",
+        "fw = u.find_spec('faster_whisper') is not None\n",
+        "ort = u.find_spec('onnxruntime') is not None\n",
+        "tr = u.find_spec('transformers') is not None\n",
+        "bnb = u.find_spec('bitsandbytes') is not None\n",
+        "cuda = False\n",
+        "if u.find_spec('torch') is not None:\n",
+        "    try:\n",
+        "        import torch\n",
+        "        cuda = bool(torch.cuda.is_available())\n",
+        "    except Exception:\n",
+        "        cuda = False\n",
+        "score = 1\n",
+        "if fw and ort and tr and cuda:\n",
+        "    score = 100 + (10 if bnb else 0)\n",
+        "elif cuda:\n",
+        "    score = 60 + (10 if (fw and ort) else 0)\n",
+        "elif fw and ort and tr:\n",
+        "    score = 30\n",
+        "elif fw and ort:\n",
+        "    score = 20\n",
+        "print(score)\n",
+    );
+    cmd.args(["-c", probe_script])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    apply_bin_env(&mut cmd);
+    apply_low_priority_no_window(&mut cmd);
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if let Ok(val) = txt.trim().parse::<u32>() {
+                return val;
             }
         }
     }
+    1
+}
 
-    #[cfg(windows)]
-    {
-        let mut py_launcher = Command::new("py");
-        py_launcher
-            .args(["-3", "-c", "import sys; print(sys.executable)"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        apply_low_priority_no_window(&mut py_launcher);
-        if let Ok(out) = py_launcher.output() {
-            if out.status.success() {
-                let exe = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                let exe_path = PathBuf::from(&exe);
-                if !exe.is_empty() && !is_windows_apps_stub(&exe_path) && exe_path.is_file() {
-                    return Some(exe_path);
+/// Discovers the best usable Python 3 interpreter on the host (excluding Windows Store aliases).
+/// Prefers an interpreter with CUDA-enabled PyTorch + faster-whisper + transformers + bitsandbytes
+/// so multi-Python Windows machines never silently fall back to a CPU-only Python earlier on PATH.
+pub fn resolve_system_python() -> Option<PathBuf> {
+    CACHED_SYSTEM_PYTHON
+        .get_or_init(|| {
+            let mut raw_candidates: Vec<PathBuf> = Vec::new();
+            let mut seen = std::collections::HashSet::<String>::new();
+            let mut push_unique = |cand: PathBuf| {
+                if !cand.is_file() || is_windows_apps_stub(&cand) {
+                    return;
+                }
+                if let Some(verified) = verify_python_executable(&cand) {
+                    let key = verified.to_string_lossy().to_ascii_lowercase();
+                    if seen.insert(key) {
+                        raw_candidates.push(verified);
+                    }
+                }
+            };
+
+            if let Some(raw_path) = std::env::var_os("PATH") {
+                for entry in std::env::split_paths(&raw_path) {
+                    push_unique(entry.join(python_exe_name()));
                 }
             }
-        }
 
-        let mut roots: Vec<PathBuf> = Vec::new();
-        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
-            roots.push(PathBuf::from(local_app).join("Programs").join("Python"));
-        }
-        if let Some(prog_files) = std::env::var_os("ProgramFiles") {
-            roots.push(PathBuf::from(prog_files));
-        }
-        roots.push(PathBuf::from("C:\\"));
-
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        for root in roots {
-            if let Ok(entries) = std::fs::read_dir(&root) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                    if name.starts_with("python3") {
-                        let py = entry.path().join("python.exe");
-                        if py.is_file() {
-                            candidates.push(py);
+            #[cfg(windows)]
+            {
+                let mut py_launcher = Command::new("py");
+                py_launcher
+                    .args(["-3", "-c", "import sys; print(sys.executable)"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                apply_low_priority_no_window(&mut py_launcher);
+                if let Ok(out) = py_launcher.output() {
+                    if out.status.success() {
+                        let exe = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if !exe.is_empty() {
+                            push_unique(PathBuf::from(exe));
                         }
                     }
                 }
-            }
-        }
-        // Prefer highest minor version (e.g. Python312 before Python311)
-        candidates.sort();
-        candidates.reverse();
-        for cand in candidates {
-            if let Some(verified) = verify_python_executable(&cand) {
-                return Some(verified);
-            }
-        }
-    }
 
-    None
+                let mut roots: Vec<PathBuf> = Vec::new();
+                if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+                    roots.push(PathBuf::from(local_app).join("Programs").join("Python"));
+                }
+                if let Some(prog_files) = std::env::var_os("ProgramFiles") {
+                    roots.push(PathBuf::from(prog_files));
+                }
+                roots.push(PathBuf::from("C:\\"));
+
+                let mut scanned: Vec<PathBuf> = Vec::new();
+                for root in roots {
+                    if let Ok(entries) = std::fs::read_dir(&root) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                            if name.starts_with("python3") {
+                                let py = entry.path().join("python.exe");
+                                if py.is_file() {
+                                    scanned.push(py);
+                                }
+                            }
+                        }
+                    }
+                }
+                scanned.sort();
+                scanned.reverse();
+                for cand in scanned {
+                    push_unique(cand);
+                }
+            }
+
+            let mut best: Option<(u32, PathBuf)> = None;
+            for cand in raw_candidates {
+                let score = score_python_executable(&cand);
+                let replace = match &best {
+                    None => true,
+                    Some((best_score, _)) => score > *best_score,
+                };
+                if replace {
+                    best = Some((score, cand));
+                }
+                if score >= 110 {
+                    // Ideal CUDA + faster-whisper + onnxruntime + transformers + bitsandbytes interpreter found.
+                    break;
+                }
+            }
+
+            if let Some((score, ref path)) = best {
+                AppLogger::info(format!(
+                    "Selected Python runtime: {} (capability score: {})",
+                    path.display(),
+                    score
+                ));
+            }
+            best.map(|(_, p)| p)
+        })
+        .clone()
 }
 
 /// Checks whether `python_exe` can import both `faster_whisper` and `onnxruntime`.
@@ -1332,5 +1410,14 @@ mod tests {
         )));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_resolve_system_python_scores_cleanly() {
+        if let Some(selected) = resolve_system_python() {
+            let score = score_python_executable(&selected);
+            eprintln!("Selected Python: {} (score: {})", selected.display(), score);
+            assert!(score >= 1);
+        }
     }
 }

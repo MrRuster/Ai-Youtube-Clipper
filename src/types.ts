@@ -32,7 +32,7 @@ export const LANGUAGE_MODES: {
     id: "hi",
     label: "Hindi",
     shortLabel: "Hindi",
-    hint: "Devanagari Hindi script",
+    hint: "Hindi script",
   },
 ];
 
@@ -153,6 +153,8 @@ export interface ClipCandidate {
   duration_sec: number;
   preview_text: string;
   hook_tags: string[];
+  ai_score?: number | null;
+  ai_reason?: string | null;
 }
 
 export interface SavedCustomClip extends ClipCandidate {

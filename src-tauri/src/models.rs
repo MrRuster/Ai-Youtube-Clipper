@@ -147,6 +147,10 @@ pub struct ClipCandidate {
     pub duration_sec: f64,
     pub preview_text: String,
     pub hook_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
