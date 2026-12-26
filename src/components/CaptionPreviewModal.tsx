@@ -5,14 +5,15 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  Bold,
   Clapperboard,
   Eye,
   EyeOff,
+  GripVertical,
   Loader2,
   Pause,
   Play,
@@ -26,7 +27,6 @@ import {
 } from "lucide-react";
 import {
   formatDurationDetailed,
-  formatSeconds,
   type CaptionStyleConfig,
   type ClipAspectRatio,
   type ClipCandidate,
@@ -77,6 +77,69 @@ interface CaptionPreviewModalProps {
 }
 
 const COLOR_SWATCHES = ["#FFFFFF", "#FACC15", "#22D3EE", "#F472B6", "#4ADE80", "#000000"];
+const CAPTION_STYLE_STORAGE_KEY = "yttcliper.captionStyle.v1";
+
+function loadSavedCaptionStyle(
+  aspect: ClipAspectRatio,
+  playResY: number
+): CaptionStyleConfig {
+  const defaults = createDefaultCaptionStyle(aspect, playResY);
+  const bounds = getFontSizeBounds(aspect, playResY);
+  if (typeof window === "undefined") return defaults;
+  try {
+    const raw = window.localStorage.getItem(CAPTION_STYLE_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<CaptionStyleConfig>;
+    if (!parsed || typeof parsed !== "object") return defaults;
+    return {
+      ...defaults,
+      ...(typeof parsed.fontSize === "number" && Number.isFinite(parsed.fontSize)
+        ? {
+            fontSize: Math.min(
+              bounds.max,
+              Math.max(bounds.min, Math.round(parsed.fontSize))
+            ),
+          }
+        : {}),
+      ...(typeof parsed.bold === "boolean" ? { bold: parsed.bold } : {}),
+      ...(typeof parsed.textColor === "string" ? { textColor: parsed.textColor } : {}),
+      ...(typeof parsed.outlineColor === "string"
+        ? { outlineColor: parsed.outlineColor }
+        : {}),
+      ...(typeof parsed.outlineWidth === "number" && Number.isFinite(parsed.outlineWidth)
+        ? { outlineWidth: parsed.outlineWidth }
+        : {}),
+      ...(typeof parsed.shadow === "number" && Number.isFinite(parsed.shadow)
+        ? { shadow: parsed.shadow }
+        : {}),
+      ...(typeof parsed.backgroundBox === "boolean"
+        ? { backgroundBox: parsed.backgroundBox }
+        : {}),
+      ...(typeof parsed.backgroundColor === "string"
+        ? { backgroundColor: parsed.backgroundColor }
+        : {}),
+      ...(typeof parsed.backgroundOpacity === "number" &&
+      Number.isFinite(parsed.backgroundOpacity)
+        ? { backgroundOpacity: parsed.backgroundOpacity }
+        : {}),
+      ...(typeof parsed.verticalPosition === "number" &&
+      Number.isFinite(parsed.verticalPosition)
+        ? { verticalPosition: Math.min(92, Math.max(8, parsed.verticalPosition)) }
+        : {}),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveCaptionStyle(style: CaptionStyleConfig): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(CAPTION_STYLE_STORAGE_KEY, JSON.stringify(style));
+  } catch {
+    // ignore storage quota / access errors
+  }
+}
 
 function hexToRgba(hex: string, opacity: number): string {
   const clean = hex.replace("#", "").trim();
@@ -122,6 +185,52 @@ function buildOutlineTextShadow(
   return shadows.join(", ");
 }
 
+function roundTimeValue(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.round(val * 100) / 100;
+}
+
+function formatTimeInputValue(val: number): string {
+  if (!Number.isFinite(val)) return "0";
+  return String(roundTimeValue(val));
+}
+
+function parseTimestampInput(raw: string): number | null {
+  const cleaned = raw
+    .trim()
+    .replace(/s(?:ec(?:onds?)?)?$/i, "")
+    .trim();
+  if (!cleaned) return null;
+
+  if (cleaned.includes(":")) {
+    const parts = cleaned.split(":").map((p) => p.trim());
+    if (parts.length < 2 || parts.length > 3) return null;
+    if (parts.some((p) => p === "")) return null;
+    const nums = parts.map((p) => Number(p));
+    if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    if (parts.length === 2) {
+      return roundTimeValue(nums[0] * 60 + nums[1]);
+    }
+    return roundTimeValue(nums[0] * 3600 + nums[1] * 60 + nums[2]);
+  }
+
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return roundTimeValue(num);
+}
+
+interface CueDragState {
+  draggedId: string;
+  fromIndex: number;
+  insertIndex: number;
+}
+
+interface EditingCueTime {
+  cueId: string;
+  field: "start" | "end";
+  draft: string;
+}
+
 export function CaptionPreviewModal({
   pending,
   segments,
@@ -145,13 +254,14 @@ export function CaptionPreviewModal({
   const [isPlaying, setIsPlaying] = useState(false);
   const [showSafeArea, setShowSafeArea] = useState(true);
 
-  const [wordsPerCue, setWordsPerCue] = useState(() =>
-    defaultWordsPerCueForAspect(aspectRatio)
-  );
   const [cues, setCues] = useState<CustomCaptionCue[]>([]);
+  const [selectedCueId, setSelectedCueId] = useState<string | null>(null);
+  const [editingTime, setEditingTime] = useState<EditingCueTime | null>(null);
+  const [dragState, setDragState] = useState<CueDragState | null>(null);
   const [style, setStyle] = useState<CaptionStyleConfig>(() =>
-    createDefaultCaptionStyle(aspectRatio, 1920)
+    loadSavedCaptionStyle(aspectRatio, 1920)
   );
+  const styleRef = useRef<CaptionStyleConfig>(style);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
@@ -160,7 +270,15 @@ export function CaptionPreviewModal({
   });
   const camCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const modalAudioRef = useRef<HTMLAudioElement | null>(null);
+  const cuesListRef = useRef<HTMLDivElement | null>(null);
   const cueRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const cueTextareaRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
+  const cuesRef = useRef<CustomCaptionCue[]>([]);
+  const dragStateRef = useRef<CueDragState | null>(null);
+  const lastPointerYRef = useRef<number>(0);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const skipBlurCommitRef = useRef<boolean>(false);
+  const pendingFocusCueIdRef = useRef<string | null>(null);
   const rafRef = useRef<number | null>(null);
   const lastTickRef = useRef<number>(0);
   const playheadRef = useRef<number>(0);
@@ -170,6 +288,40 @@ export function CaptionPreviewModal({
   useEffect(() => {
     playheadRef.current = playhead;
   }, [playhead]);
+
+  useEffect(() => {
+    styleRef.current = style;
+  }, [style]);
+
+  const updateStyle = useCallback(
+    (updater: (prev: CaptionStyleConfig) => CaptionStyleConfig) => {
+      const next = updater(styleRef.current);
+      styleRef.current = next;
+      setStyle(next);
+      saveCaptionStyle(next);
+    },
+    []
+  );
+
+  useEffect(() => {
+    cuesRef.current = cues;
+    if (pendingFocusCueIdRef.current) {
+      const targetId = pendingFocusCueIdRef.current;
+      const textarea = cueTextareaRefs.current.get(targetId);
+      if (textarea) {
+        pendingFocusCueIdRef.current = null;
+        textarea.focus();
+        textarea.select();
+        cueRowRefs.current.get(targetId)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    }
+  }, [cues]);
+
+  useEffect(() => {
+    dragStateRef.current = dragState;
+  }, [dragState]);
+
+  const isDragging = dragState !== null;
 
   const resolution = useMemo(
     () => getExportResolution(aspectRatio, frame?.width, frame?.height),
@@ -191,6 +343,10 @@ export function CaptionPreviewModal({
     if (!pending) {
       setIsPlaying(false);
       setPlayhead(0);
+      setSelectedCueId(null);
+      setEditingTime(null);
+      dragStateRef.current = null;
+      setDragState(null);
       return;
     }
 
@@ -208,9 +364,17 @@ export function CaptionPreviewModal({
       selectedLanguage
     );
 
-    setWordsPerCue(defaultWords);
-    setCues(chunkTimedWordsToCues(words, dur, defaultWords));
-    setStyle(createDefaultCaptionStyle(pending.aspectRatio, res.height));
+    const initialCues = chunkTimedWordsToCues(words, dur, defaultWords);
+    cuesRef.current = initialCues;
+    setCues(initialCues);
+    setSelectedCueId(null);
+    setEditingTime(null);
+    setDragState(null);
+    dragStateRef.current = null;
+    pendingFocusCueIdRef.current = null;
+    const loadedStyle = loadSavedCaptionStyle(pending.aspectRatio, res.height);
+    styleRef.current = loadedStyle;
+    setStyle(loadedStyle);
     setPlayhead(0);
     setIsPlaying(false);
     setShowSafeArea(true);
@@ -264,9 +428,15 @@ export function CaptionPreviewModal({
     return () => ro.disconnect();
   }, [open, aspectRatio]);
 
-  // Draw 9:16+cam split frame on canvas when needed
+  // Draw 9:16+cam split or 1:1+cam corner overlay frame on canvas when needed
   useEffect(() => {
-    if (!open || aspectRatio !== "9:16+cam" || !frame?.data_url) return;
+    if (
+      !open ||
+      (aspectRatio !== "9:16+cam" && aspectRatio !== "1:1+cam") ||
+      !frame?.data_url
+    ) {
+      return;
+    }
     const canvas = camCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -283,10 +453,6 @@ export function CaptionPreviewModal({
         h: 0.34,
         cam_out_h: 840,
       };
-      const camOutH = Math.min(1120, Math.max(240, Math.round((crop.cam_out_h ?? 840) / 2) * 2));
-      const gameOutH = Math.max(1, 1920 - camOutH);
-      const previewCamH = Math.round((cw * camOutH) / 1080);
-      const previewGameH = ch - previewCamH;
 
       ctx.clearRect(0, 0, cw, ch);
 
@@ -294,6 +460,46 @@ export function CaptionPreviewModal({
       const rawSy = crop.y * img.naturalHeight;
       const rawSw = Math.max(2, crop.w * img.naturalWidth);
       const rawSh = Math.max(2, crop.h * img.naturalHeight);
+
+      if (aspectRatio === "1:1+cam") {
+        // Base layer: center-crop gameplay to fill 1080×1080 square
+        const gameSide = Math.min(img.naturalWidth, img.naturalHeight);
+        const gx = (img.naturalWidth - gameSide) / 2;
+        const gy = (img.naturalHeight - gameSide) / 2;
+        ctx.drawImage(img, gx, gy, gameSide, gameSide, 0, 0, cw, ch);
+
+        // Overlay layer: bottom-left corner webcam preserving exact pixel aspect ratio
+        const camAr = rawSw / rawSh;
+        const maxW = (380 / 1080) * cw;
+        const maxH = (300 / 1080) * ch;
+        const margin = (28 / 1080) * cw;
+        let drawW = maxW;
+        let drawH = drawW / camAr;
+        if (drawH > maxH) {
+          drawH = maxH;
+          drawW = drawH * camAr;
+        }
+        const dx = margin;
+        const dy = ch - margin - drawH;
+
+        ctx.save();
+        ctx.shadowColor = "rgba(0,0,0,0.45)";
+        ctx.shadowBlur = 10;
+        ctx.shadowOffsetY = 2;
+        ctx.drawImage(img, rawSx, rawSy, rawSw, rawSh, dx, dy, drawW, drawH);
+        ctx.restore();
+
+        ctx.strokeStyle = "rgba(255,255,255,0.22)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(dx + 0.5, dy + 0.5, Math.max(0, drawW - 1), Math.max(0, drawH - 1));
+        return;
+      }
+
+      const camOutH = Math.min(1120, Math.max(240, Math.round((crop.cam_out_h ?? 840) / 2) * 2));
+      const gameOutH = Math.max(1, 1920 - camOutH);
+      const previewCamH = Math.round((cw * camOutH) / 1080);
+      const previewGameH = ch - previewCamH;
+
       const camTargetAr = 1080 / camOutH;
       const camDrawW = Math.min(rawSw, rawSh * camTargetAr);
       const camDrawH = Math.min(rawSh, rawSw / camTargetAr);
@@ -324,11 +530,26 @@ export function CaptionPreviewModal({
     img.src = frame.data_url;
   }, [open, aspectRatio, frame, pending?.webcamCrop]);
 
-  // Escape to close
+  // Escape to cancel active drag/time edit, or close modal
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (e.defaultPrevented) return;
+        const target = e.target;
+        if (
+          target instanceof HTMLInputElement &&
+          target.dataset.cueTimeInput === "true"
+        ) {
+          return;
+        }
+        if (dragStateRef.current !== null) {
+          e.preventDefault();
+          e.stopPropagation();
+          dragStateRef.current = null;
+          setDragState(null);
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         onCancel();
@@ -416,19 +637,33 @@ export function CaptionPreviewModal({
       setIsPlaying(false);
       return;
     }
+    setSelectedCueId(null);
     if (playhead >= clipDuration - 0.05) {
       jumpToPlayhead(0);
     }
     setIsPlaying(true);
   }, [isPlaying, playhead, clipDuration, jumpToPlayhead]);
 
-  // Active cue lookup
+  // Active cue lookup: exact selected cue when paused, otherwise half-open [start, end)
   const activeCue = useMemo(() => {
+    if (!isPlaying && selectedCueId) {
+      const selected = cues.find((c) => c.id === selectedCueId);
+      if (
+        selected &&
+        playhead >= selected.start - 0.01 &&
+        playhead <= selected.end + 0.01
+      ) {
+        return selected;
+      }
+    }
     return (
-      cues.find((c) => playhead >= c.start && playhead <= c.end && c.text.trim().length > 0) ??
-      null
+      cues.find(
+        (c, idx) =>
+          playhead >= c.start &&
+          (idx === cues.length - 1 ? playhead <= c.end : playhead < c.end)
+      ) ?? null
     );
-  }, [cues, playhead]);
+  }, [cues, playhead, isPlaying, selectedCueId]);
 
   // Scroll active cue gently into view during playback
   useEffect(() => {
@@ -441,34 +676,94 @@ export function CaptionPreviewModal({
     }
   }, [isPlaying, activeCue]);
 
-  const handleRechunkSlider = (nextWordsPerCue: number) => {
-    const clamped = Math.min(6, Math.max(2, Math.round(nextWordsPerCue)));
-    setWordsPerCue(clamped);
-    if (timedWords.length > 0) {
-      setCues(chunkTimedWordsToCues(timedWords, clipDuration, clamped));
-    }
-  };
-
   const handleResetToAuto = () => {
     const defWords = defaultWordsPerCueForAspect(aspectRatio);
-    setWordsPerCue(defWords);
-    setCues(chunkTimedWordsToCues(timedWords, clipDuration, defWords));
-    setStyle(createDefaultCaptionStyle(aspectRatio, resolution.height));
+    const next = chunkTimedWordsToCues(timedWords, clipDuration, defWords);
+    cuesRef.current = next;
+    setCues(next);
+    setSelectedCueId(null);
+    setEditingTime(null);
+    const factoryStyle = createDefaultCaptionStyle(aspectRatio, resolution.height);
+    styleRef.current = factoryStyle;
+    setStyle(factoryStyle);
+    saveCaptionStyle(factoryStyle);
   };
 
-  const handleUpdateCue = (id: string, patch: Partial<CustomCaptionCue>) => {
-    setCues((prev) =>
-      prev.map((c) => {
-        if (c.id !== id) return c;
-        const merged = { ...c, ...patch };
-        return patch.start !== undefined || patch.end !== undefined
-          ? clampCueTiming(merged, clipDuration)
-          : merged;
-      })
-    );
+  const handleUpdateCueText = (id: string, text: string) => {
+    setCues((prev) => {
+      const next = prev.map((c) => (c.id === id ? { ...c, text } : c));
+      cuesRef.current = next;
+      return next;
+    });
   };
+
+  const commitCueTimeInput = useCallback(
+    (id: string, field: "start" | "end", raw: string) => {
+      const parsed = parseTimestampInput(raw);
+      if (parsed === null) return;
+
+      const prev = cuesRef.current;
+      const idx = prev.findIndex((c) => c.id === id);
+      if (idx < 0) return;
+
+      const current = prev[idx];
+      const next = [...prev];
+
+      if (field === "start") {
+        const maxStart =
+          clipDuration > 0
+            ? Math.max(0, roundTimeValue(clipDuration - 0.1))
+            : Number.POSITIVE_INFINITY;
+        const nextStart = roundTimeValue(Math.min(maxStart, Math.max(0, parsed)));
+        let nextEnd = current.end;
+        if (nextEnd < roundTimeValue(nextStart + 0.1)) {
+          const minRequired = roundTimeValue(nextStart + 0.1);
+          nextEnd =
+            clipDuration > 0
+              ? roundTimeValue(Math.min(clipDuration, minRequired))
+              : minRequired;
+        }
+        next[idx] = { ...current, start: nextStart, end: nextEnd };
+      } else {
+        const maxEnd =
+          clipDuration > 0 ? roundTimeValue(clipDuration) : Number.POSITIVE_INFINITY;
+        const minEnd = roundTimeValue(current.start + 0.1);
+        const upperBound = Math.max(minEnd, maxEnd);
+        const nextEnd = roundTimeValue(
+          Math.min(upperBound, Math.max(minEnd, parsed))
+        );
+        next[idx] = { ...current, end: nextEnd };
+
+        // Auto-cascade: snap the next cue's start to this cue's new end
+        if (idx + 1 < next.length) {
+          const nextCue = next[idx + 1];
+          const cascadedStart = nextEnd;
+          let cascadedEnd = nextCue.end;
+          if (cascadedEnd <= roundTimeValue(cascadedStart + 0.1)) {
+            const bumped = roundTimeValue(cascadedStart + 0.5);
+            cascadedEnd =
+              clipDuration > 0
+                ? roundTimeValue(
+                    Math.max(cascadedStart, Math.min(clipDuration, bumped))
+                  )
+                : bumped;
+          }
+          next[idx + 1] = {
+            ...nextCue,
+            start: cascadedStart,
+            end: cascadedEnd,
+          };
+        }
+      }
+
+      cuesRef.current = next;
+      setCues(next);
+    },
+    [clipDuration]
+  );
 
   const handleSplitCue = (id: string) => {
+    setSelectedCueId((curr) => (curr === id ? null : curr));
     setCues((prev) => {
       const idx = prev.findIndex((c) => c.id === id);
       if (idx < 0) return prev;
@@ -477,34 +772,228 @@ export function CaptionPreviewModal({
       const [a, b] = splitCaptionCue(target, clipDuration);
       const next = [...prev];
       next.splice(idx, 1, a, b);
+      cuesRef.current = next;
       return next;
     });
   };
 
   const handleDeleteCue = (id: string) => {
-    setCues((prev) => prev.filter((c) => c.id !== id));
+    setSelectedCueId((curr) => (curr === id ? null : curr));
+    setCues((prev) => {
+      const next = prev.filter((c) => c.id !== id);
+      cuesRef.current = next;
+      return next;
+    });
   };
 
-  const handleAddCue = () => {
+  const handleInsertCueAfter = (idx: number) => {
+    const newId = `cue-manual-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 6)}`;
+
     setCues((prev) => {
-      const sorted = [...prev].sort((a, b) => a.start - b.start);
-      let insertStart = roundTenths(playhead);
-      if (sorted.length > 0 && playhead === 0) {
-        insertStart = roundTenths(Math.min(clipDuration - 0.5, sorted[sorted.length - 1].end));
-      }
-      insertStart = Math.max(0, Math.min(roundTenths(clipDuration - 0.2), insertStart));
-      const insertEnd = roundTenths(Math.min(clipDuration, insertStart + 2.0));
-      const newCue: CustomCaptionCue = clampCueTiming(
-        {
-          id: `cue-manual-${Date.now().toString(36)}`,
-          start: insertStart,
-          end: Math.max(roundTenths(insertStart + 0.5), insertEnd),
+      if (prev.length === 0) {
+        const startVal = roundTimeValue(
+          Math.max(0, Math.min(clipDuration > 0 ? Math.max(0, clipDuration - 0.5) : playhead, playhead))
+        );
+        const endVal = roundTimeValue(
+          clipDuration > 0
+            ? Math.min(clipDuration, startVal + 1.5)
+            : startVal + 2.0
+        );
+        const firstCue: CustomCaptionCue = {
+          id: newId,
+          start: startVal,
+          end: Math.max(roundTimeValue(startVal + 0.1), endVal),
           text: "New caption",
-        },
-        clipDuration
-      );
-      return [...prev, newCue].sort((a, b) => a.start - b.start);
+        };
+        const next = [firstCue];
+        cuesRef.current = next;
+        return next;
+      }
+
+      const safeIdx = Math.max(0, Math.min(prev.length - 1, idx));
+      const current = prev[safeIdx];
+      const nextCue = prev[safeIdx + 1];
+      const newStart = roundTimeValue(current.end);
+      let newEnd: number;
+      if (nextCue && nextCue.start > newStart + 0.2) {
+        newEnd = roundTimeValue(nextCue.start);
+      } else {
+        newEnd = roundTimeValue(
+          Math.min(
+            clipDuration > 0 ? clipDuration : newStart + 2.0,
+            newStart + 1.5
+          )
+        );
+      }
+      if (newEnd < roundTimeValue(newStart + 0.1)) {
+        newEnd = roundTimeValue(newStart + 0.1);
+      }
+
+      const newCue: CustomCaptionCue = {
+        id: newId,
+        start: newStart,
+        end: newEnd,
+        text: "New caption",
+      };
+
+      const next = [...prev];
+      next.splice(safeIdx + 1, 0, newCue);
+      cuesRef.current = next;
+      return next;
     });
+
+    // Keep playback position and play/pause state untouched when inserting a new cue.
+    pendingFocusCueIdRef.current = newId;
+    if (!isPlaying) {
+      setSelectedCueId(newId);
+    }
+  };
+
+  // Pointer-events drag-to-reorder (reliable in Tauri WebView2 on Windows)
+  const computeInsertIndex = useCallback((clientY: number): number => {
+    const list = cuesRef.current;
+    for (let i = 0; i < list.length; i++) {
+      const el = cueRowRefs.current.get(list[i].id);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (clientY < rect.top + rect.height / 2) {
+        return i;
+      }
+    }
+    return list.length;
+  }, []);
+
+  useEffect(() => {
+    if (!isDragging) {
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+      document.body.style.cursor = "";
+      return;
+    }
+
+    document.body.style.cursor = "grabbing";
+
+    const updateFromPointerY = (clientY: number) => {
+      const current = dragStateRef.current;
+      if (!current) return;
+      const nextInsert = computeInsertIndex(clientY);
+      if (nextInsert !== current.insertIndex) {
+        const updated = { ...current, insertIndex: nextInsert };
+        dragStateRef.current = updated;
+        setDragState(updated);
+      }
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      lastPointerYRef.current = e.clientY;
+      updateFromPointerY(e.clientY);
+    };
+
+    const handlePointerUp = () => {
+      const current = dragStateRef.current;
+      dragStateRef.current = null;
+      setDragState(null);
+      if (!current) return;
+
+      const { fromIndex, insertIndex } = current;
+      let toIndex = insertIndex;
+      if (toIndex > fromIndex) {
+        toIndex -= 1;
+      }
+      if (toIndex !== fromIndex) {
+        setCues((prev) => {
+          if (
+            fromIndex < 0 ||
+            fromIndex >= prev.length ||
+            toIndex < 0 ||
+            toIndex >= prev.length
+          ) {
+            return prev;
+          }
+          const next = [...prev];
+          const [moved] = next.splice(fromIndex, 1);
+          next.splice(toIndex, 0, moved);
+          cuesRef.current = next;
+          return next;
+        });
+      }
+    };
+
+    const handlePointerCancel = () => {
+      dragStateRef.current = null;
+      setDragState(null);
+    };
+
+    const autoScrollStep = () => {
+      const container = cuesListRef.current;
+      if (container && dragStateRef.current) {
+        const rect = container.getBoundingClientRect();
+        const edge = 48;
+        const py = lastPointerYRef.current;
+        let delta = 0;
+        if (py < rect.top + edge) {
+          const intensity = Math.min(1, (rect.top + edge - py) / edge);
+          delta = -Math.ceil(2 + intensity * 10);
+        } else if (py > rect.bottom - edge) {
+          const intensity = Math.min(1, (py - (rect.bottom - edge)) / edge);
+          delta = Math.ceil(2 + intensity * 10);
+        }
+        if (delta !== 0) {
+          const prevScroll = container.scrollTop;
+          container.scrollTop += delta;
+          if (container.scrollTop !== prevScroll) {
+            updateFromPointerY(py);
+          }
+        }
+      }
+      autoScrollRafRef.current = requestAnimationFrame(autoScrollStep);
+    };
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointercancel", handlePointerCancel);
+    autoScrollRafRef.current = requestAnimationFrame(autoScrollStep);
+
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+      window.removeEventListener("pointercancel", handlePointerCancel);
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+      document.body.style.cursor = "";
+    };
+  }, [isDragging, computeInsertIndex]);
+
+  const handleGripPointerDown = (
+    e: ReactPointerEvent<HTMLButtonElement>,
+    cueId: string,
+    idx: number
+  ) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (
+      document.activeElement instanceof HTMLInputElement &&
+      document.activeElement.dataset.cueTimeInput === "true"
+    ) {
+      document.activeElement.blur();
+    }
+
+    lastPointerYRef.current = e.clientY;
+    const initial: CueDragState = {
+      draggedId: cueId,
+      fromIndex: idx,
+      insertIndex: idx,
+    };
+    dragStateRef.current = initial;
+    setDragState(initial);
   };
 
   // Layout math for live preview caption & safe area border
@@ -515,7 +1004,7 @@ export function CaptionPreviewModal({
   );
 
   const fittedActiveCue = useMemo(() => {
-    if (!activeCue) return null;
+    if (!activeCue || activeCue.text.trim().length === 0) return null;
     return wrapAndFitCaptionCue(activeCue.text, style, resolution.width, resolution.height);
   }, [activeCue, style, resolution.width, resolution.height]);
 
@@ -529,7 +1018,7 @@ export function CaptionPreviewModal({
   const previewStageContainerStyle: CSSProperties =
     aspectRatio === "9:16" || aspectRatio === "9:16+cam"
       ? { aspectRatio: "9 / 16", height: "min(56vh, 520px)", maxWidth: "100%" }
-      : aspectRatio === "1:1"
+      : aspectRatio === "1:1" || aspectRatio === "1:1+cam"
         ? { aspectRatio: "1 / 1", height: "min(50vh, 430px)", maxWidth: "100%" }
         : { aspectRatio: `${resolution.width} / ${resolution.height}`, width: "100%", maxHeight: "46vh" };
 
@@ -629,12 +1118,6 @@ export function CaptionPreviewModal({
               <Subtitles className="h-3.5 w-3.5" />
               <span>Caption Studio</span>
             </span>
-            <span className="rounded-full border border-white/[0.1] bg-white/[0.05] px-2.5 py-0.5 font-mono text-[11px] text-zinc-200">
-              {aspectRatio === "9:16+cam" ? "9:16 with Cam" : aspectRatio} • {resolution.width}×{resolution.height}
-            </span>
-            <h2 className="truncate text-sm font-semibold text-[#F5F5FA]">
-              {pending.clip.title}
-            </h2>
           </div>
 
           <button
@@ -694,11 +1177,11 @@ export function CaptionPreviewModal({
                 style={previewStageContainerStyle}
                 className="relative overflow-hidden rounded-xl border border-white/[0.16] bg-[#07070B] shadow-2xl"
               >
-                {aspectRatio === "9:16+cam" && frame ? (
+                {(aspectRatio === "9:16+cam" || aspectRatio === "1:1+cam") && frame ? (
                   <canvas
                     ref={camCanvasRef}
                     width={360}
-                    height={640}
+                    height={aspectRatio === "1:1+cam" ? 360 : 640}
                     className="h-full w-full object-contain"
                   />
                 ) : frame ? (
@@ -745,12 +1228,9 @@ export function CaptionPreviewModal({
 
             {/* Scrubber & Play/Pause Controls */}
             <div className="space-y-2 rounded-2xl border border-white/[0.08] bg-black/35 px-3.5 py-3">
-              <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+              <div className="flex items-center font-mono text-[11px]">
                 <span className="font-semibold text-white tabular-nums">
                   {formatDurationDetailed(playhead)} / {formatDurationDetailed(clipDuration)}
-                </span>
-                <span className="text-zinc-400 tabular-nums">
-                  Stream @ {formatSeconds(startSec + playhead)}
                 </span>
               </div>
 
@@ -775,6 +1255,7 @@ export function CaptionPreviewModal({
                   step={0.05}
                   value={Math.min(clipDuration, Math.max(0, playhead))}
                   onChange={(e) => {
+                    setSelectedCueId(null);
                     setIsPlaying(false);
                     jumpToPlayhead(parseFloat(e.target.value));
                   }}
@@ -790,50 +1271,25 @@ export function CaptionPreviewModal({
 
           {/* Right Pane: Per-Second Caption List & Style Controls */}
           <div className="flex min-h-0 flex-col gap-3 overflow-hidden">
-            {/* Re-Chunk & Cue Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.08] bg-black/35 px-4 py-2.5">
-              <div className="flex items-center gap-3">
-                <span className="font-mono text-[11px] font-semibold text-zinc-300">
-                  Re-chunk
-                </span>
-                <input
-                  type="range"
-                  min={2}
-                  max={6}
-                  step={1}
-                  disabled={timedWords.length === 0}
-                  value={wordsPerCue}
-                  onChange={(e) => handleRechunkSlider(parseInt(e.target.value, 10))}
-                  aria-label="Words per caption cue"
-                  className="mono-slider w-24 disabled:opacity-40"
-                />
-                <span className="rounded-full border border-white/[0.1] bg-white/[0.06] px-2.5 py-0.5 font-mono text-[11px] font-semibold text-white">
-                  {wordsPerCue} words
-                </span>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleAddCue}
-                  className="inline-flex items-center gap-1 rounded-full border border-cyan-400/35 bg-cyan-400/15 px-3 py-1 text-xs font-semibold text-cyan-100 hover:bg-cyan-400/25"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Add Cue</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleResetToAuto}
-                  className="inline-flex items-center gap-1 rounded-full border border-white/[0.12] bg-white/[0.05] px-3 py-1 text-xs font-medium text-zinc-200 hover:bg-white/[0.12]"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  <span>Reset to Auto</span>
-                </button>
-              </div>
+            {/* Cue Toolbar */}
+            <div className="flex items-center justify-end gap-2 rounded-2xl border border-white/[0.08] bg-black/35 px-4 py-2.5">
+              <button
+                type="button"
+                onClick={handleResetToAuto}
+                className="inline-flex items-center gap-1 rounded-full border border-white/[0.12] bg-white/[0.05] px-3 py-1 text-xs font-medium text-zinc-200 hover:bg-white/[0.12]"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Reset to Auto</span>
+              </button>
             </div>
 
             {/* Per-Second Caption Cues List */}
-            <div className="min-h-[180px] flex-1 space-y-2 overflow-y-auto pr-1">
+            <div
+              ref={cuesListRef}
+              className={`min-h-[180px] flex-1 space-y-2 overflow-y-auto pr-1 ${
+                dragState ? "select-none" : ""
+              }`}
+            >
               {cues.length === 0 ? (
                 <div className="flex h-full min-h-[140px] flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.12] bg-black/25 p-6 text-center">
                   <p className="text-xs font-medium text-zinc-300">
@@ -841,7 +1297,7 @@ export function CaptionPreviewModal({
                   </p>
                   <button
                     type="button"
-                    onClick={handleAddCue}
+                    onClick={() => handleInsertCueAfter(0)}
                     className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-cyan-400/35 bg-cyan-400/15 px-3.5 py-1.5 text-xs font-semibold text-cyan-100 hover:bg-cyan-400/25"
                   >
                     <Plus className="h-3.5 w-3.5" />
@@ -850,7 +1306,26 @@ export function CaptionPreviewModal({
                 </div>
               ) : (
                 cues.map((cue, idx) => {
-                  const isActive = activeCue?.id === cue.id;
+                  const isActive =
+                    activeCue?.id === cue.id ||
+                    (!isPlaying && selectedCueId === cue.id);
+                  const isDragged = dragState?.draggedId === cue.id;
+                  const showDropBefore =
+                    dragState !== null &&
+                    dragState.insertIndex === idx &&
+                    dragState.insertIndex !== dragState.fromIndex &&
+                    dragState.insertIndex !== dragState.fromIndex + 1;
+                  const showDropAfter =
+                    dragState !== null &&
+                    idx === cues.length - 1 &&
+                    dragState.insertIndex === cues.length &&
+                    dragState.fromIndex !== cues.length - 1;
+
+                  const isEditingStart =
+                    editingTime?.cueId === cue.id && editingTime.field === "start";
+                  const isEditingEnd =
+                    editingTime?.cueId === cue.id && editingTime.field === "end";
+
                   return (
                     <div
                       key={cue.id}
@@ -859,17 +1334,47 @@ export function CaptionPreviewModal({
                         else cueRowRefs.current.delete(cue.id);
                       }}
                       onClick={() => {
+                        if (dragStateRef.current) return;
+                        setSelectedCueId(cue.id);
                         setIsPlaying(false);
                         jumpToPlayhead(cue.start);
                       }}
-                      className={`cursor-pointer rounded-2xl border p-3 transition-colors ${
-                        isActive
-                          ? "border-cyan-400/55 bg-cyan-400/[0.09]"
-                          : "border-white/[0.08] bg-black/30 hover:border-white/20"
+                      className={`relative cursor-pointer rounded-2xl border p-3 transition-colors ${
+                        isDragged
+                          ? "z-10 scale-[1.01] border-cyan-400/70 bg-cyan-500/[0.12] opacity-80 shadow-[0_10px_28px_-8px_rgba(34,211,238,0.45)] ring-1 ring-cyan-400/60"
+                          : isActive
+                            ? "border-cyan-400/55 bg-cyan-400/[0.09]"
+                            : dragState
+                              ? "border-white/[0.08] bg-black/30"
+                              : "border-white/[0.08] bg-black/30 hover:border-white/20"
                       }`}
                     >
+                      {showDropBefore && (
+                        <div className="pointer-events-none absolute -top-[5px] left-1 right-1 z-30 flex items-center">
+                          <span className="h-2 w-2 rounded-full bg-cyan-300 shadow-[0_0_6px_rgba(34,211,238,0.95)]" />
+                          <span className="h-[2px] flex-1 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.95)]" />
+                        </div>
+                      )}
+                      {showDropAfter && (
+                        <div className="pointer-events-none absolute -bottom-[5px] left-1 right-1 z-30 flex items-center">
+                          <span className="h-2 w-2 rounded-full bg-cyan-300 shadow-[0_0_6px_rgba(34,211,238,0.95)]" />
+                          <span className="h-[2px] flex-1 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.95)]" />
+                        </div>
+                      )}
+
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onPointerDown={(e) => handleGripPointerDown(e, cue.id, idx)}
+                            onClick={(e) => e.stopPropagation()}
+                            title="Drag to reorder cue"
+                            aria-label={`Drag to reorder cue #${idx + 1}`}
+                            className="flex h-6 w-5 shrink-0 touch-none select-none cursor-grab items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-200 active:cursor-grabbing active:text-cyan-300"
+                          >
+                            <GripVertical className="h-3.5 w-3.5" />
+                          </button>
+
                           <span className="font-mono text-[11px] font-semibold text-zinc-400">
                             #{idx + 1}
                           </span>
@@ -884,32 +1389,136 @@ export function CaptionPreviewModal({
                             <label className="flex items-center gap-1 text-zinc-400">
                               <span>Start</span>
                               <input
-                                type="number"
-                                min={0}
-                                max={Math.max(0, roundTenths(clipDuration - 0.1))}
-                                step={0.1}
-                                value={cue.start}
+                                type="text"
+                                inputMode="decimal"
+                                data-cue-time-input="true"
+                                value={
+                                  isEditingStart
+                                    ? editingTime.draft
+                                    : formatTimeInputValue(cue.start)
+                                }
+                                onFocus={(e) => {
+                                  const liveCue =
+                                    cuesRef.current.find((c) => c.id === cue.id) ?? cue;
+                                  setEditingTime({
+                                    cueId: cue.id,
+                                    field: "start",
+                                    draft: formatTimeInputValue(liveCue.start),
+                                  });
+                                  e.currentTarget.select();
+                                }}
                                 onChange={(e) =>
-                                  handleUpdateCue(cue.id, {
-                                    start: parseFloat(e.target.value) || 0,
+                                  setEditingTime({
+                                    cueId: cue.id,
+                                    field: "start",
+                                    draft: e.target.value,
                                   })
                                 }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    skipBlurCommitRef.current = true;
+                                    commitCueTimeInput(
+                                      cue.id,
+                                      "start",
+                                      e.currentTarget.value
+                                    );
+                                    setEditingTime(null);
+                                    e.currentTarget.blur();
+                                  } else if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    skipBlurCommitRef.current = true;
+                                    setEditingTime(null);
+                                    e.currentTarget.blur();
+                                  }
+                                }}
+                                onBlur={(e) => {
+                                  if (skipBlurCommitRef.current) {
+                                    skipBlurCommitRef.current = false;
+                                    return;
+                                  }
+                                  commitCueTimeInput(
+                                    cue.id,
+                                    "start",
+                                    e.currentTarget.value
+                                  );
+                                  setEditingTime((curr) =>
+                                    curr && curr.cueId === cue.id && curr.field === "start"
+                                      ? null
+                                      : curr
+                                  );
+                                }}
+                                placeholder="0.0"
+                                title="Seconds (e.g. 2.6, 10.25) or MM:SS (e.g. 0:12.5). Enter to apply, Esc to cancel."
                                 className="w-16 rounded-lg border border-white/[0.12] bg-black/50 px-1.5 py-0.5 text-[11px] text-white tabular-nums focus:border-cyan-400/60 focus:outline-none"
                               />
                             </label>
                             <label className="flex items-center gap-1 text-zinc-400">
                               <span>End</span>
                               <input
-                                type="number"
-                                min={0.1}
-                                max={clipDuration}
-                                step={0.1}
-                                value={cue.end}
+                                type="text"
+                                inputMode="decimal"
+                                data-cue-time-input="true"
+                                value={
+                                  isEditingEnd
+                                    ? editingTime.draft
+                                    : formatTimeInputValue(cue.end)
+                                }
+                                onFocus={(e) => {
+                                  const liveCue =
+                                    cuesRef.current.find((c) => c.id === cue.id) ?? cue;
+                                  setEditingTime({
+                                    cueId: cue.id,
+                                    field: "end",
+                                    draft: formatTimeInputValue(liveCue.end),
+                                  });
+                                  e.currentTarget.select();
+                                }}
                                 onChange={(e) =>
-                                  handleUpdateCue(cue.id, {
-                                    end: parseFloat(e.target.value) || 0.1,
+                                  setEditingTime({
+                                    cueId: cue.id,
+                                    field: "end",
+                                    draft: e.target.value,
                                   })
                                 }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    skipBlurCommitRef.current = true;
+                                    commitCueTimeInput(
+                                      cue.id,
+                                      "end",
+                                      e.currentTarget.value
+                                    );
+                                    setEditingTime(null);
+                                    e.currentTarget.blur();
+                                  } else if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    skipBlurCommitRef.current = true;
+                                    setEditingTime(null);
+                                    e.currentTarget.blur();
+                                  }
+                                }}
+                                onBlur={(e) => {
+                                  if (skipBlurCommitRef.current) {
+                                    skipBlurCommitRef.current = false;
+                                    return;
+                                  }
+                                  commitCueTimeInput(
+                                    cue.id,
+                                    "end",
+                                    e.currentTarget.value
+                                  );
+                                  setEditingTime((curr) =>
+                                    curr && curr.cueId === cue.id && curr.field === "end"
+                                      ? null
+                                      : curr
+                                  );
+                                }}
+                                placeholder="0.0"
+                                title="Seconds (e.g. 4.8, 10.25) or MM:SS (e.g. 0:12.5). Cascades to next cue start. Enter to apply, Esc to cancel."
                                 className="w-16 rounded-lg border border-white/[0.12] bg-black/50 px-1.5 py-0.5 text-[11px] text-white tabular-nums focus:border-cyan-400/60 focus:outline-none"
                               />
                             </label>
@@ -920,6 +1529,15 @@ export function CaptionPreviewModal({
                           className="flex items-center gap-1"
                           onClick={(e) => e.stopPropagation()}
                         >
+                          <button
+                            type="button"
+                            onClick={() => handleInsertCueAfter(idx)}
+                            title="Insert new cue below"
+                            aria-label={`Insert new cue after #${idx + 1}`}
+                            className="flex h-6 w-6 items-center justify-center rounded-full border border-cyan-400/35 bg-cyan-400/12 text-cyan-200 transition-colors hover:border-cyan-400/60 hover:bg-cyan-400/25 hover:text-white"
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
                           <button
                             type="button"
                             disabled={cue.end - cue.start < 0.2}
@@ -942,14 +1560,19 @@ export function CaptionPreviewModal({
                       </div>
 
                       <textarea
+                        ref={(node) => {
+                          if (node) cueTextareaRefs.current.set(cue.id, node);
+                          else cueTextareaRefs.current.delete(cue.id);
+                        }}
                         rows={2}
                         value={cue.text}
                         onClick={(e) => {
                           e.stopPropagation();
+                          setSelectedCueId(cue.id);
                           setIsPlaying(false);
                           jumpToPlayhead(cue.start);
                         }}
-                        onChange={(e) => handleUpdateCue(cue.id, { text: e.target.value })}
+                        onChange={(e) => handleUpdateCueText(cue.id, e.target.value)}
                         placeholder="Caption text..."
                         className="mt-2 w-full resize-none rounded-xl border border-white/[0.09] bg-black/45 px-2.5 py-1.5 text-xs leading-snug text-[#F5F5FA] placeholder:text-zinc-500 focus:border-cyan-400/50 focus:outline-none"
                       />
@@ -982,7 +1605,7 @@ export function CaptionPreviewModal({
                     step={1}
                     value={Math.min(fontBounds.max, Math.max(fontBounds.min, style.fontSize))}
                     onChange={(e) =>
-                      setStyle((s) => ({ ...s, fontSize: parseInt(e.target.value, 10) }))
+                      updateStyle((s) => ({ ...s, fontSize: parseInt(e.target.value, 10) }))
                     }
                     className="mono-slider flex-1"
                   />
@@ -991,15 +1614,17 @@ export function CaptionPreviewModal({
                   </span>
                   <button
                     type="button"
-                    onClick={() => setStyle((s) => ({ ...s, bold: !s.bold }))}
-                    title="Toggle Bold"
-                    className={`flex h-6 w-6 items-center justify-center rounded-md border text-xs transition-colors ${
+                    onClick={() => updateStyle((s) => ({ ...s, bold: !s.bold }))}
+                    title={style.bold ? "Bold: ON" : "Bold: OFF"}
+                    aria-label="Toggle Bold"
+                    aria-pressed={style.bold}
+                    className={`flex h-6 w-6 items-center justify-center font-bold text-[15px] leading-none transition-colors ${
                       style.bold
-                        ? "border-cyan-400/50 bg-cyan-400/20 text-cyan-100"
-                        : "border-white/[0.1] bg-white/[0.04] text-zinc-400"
+                        ? "text-emerald-400 hover:text-emerald-300"
+                        : "text-zinc-500 hover:text-zinc-300"
                     }`}
                   >
-                    <Bold className="h-3.5 w-3.5" />
+                    B
                   </button>
                 </div>
 
@@ -1013,7 +1638,7 @@ export function CaptionPreviewModal({
                     step={1}
                     value={style.verticalPosition}
                     onChange={(e) =>
-                      setStyle((s) => ({
+                      updateStyle((s) => ({
                         ...s,
                         verticalPosition: parseInt(e.target.value, 10),
                       }))
@@ -1030,7 +1655,7 @@ export function CaptionPreviewModal({
                         key={preset.label}
                         type="button"
                         onClick={() =>
-                          setStyle((s) => ({ ...s, verticalPosition: preset.val }))
+                          updateStyle((s) => ({ ...s, verticalPosition: preset.val }))
                         }
                         className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
                           Math.abs(style.verticalPosition - preset.val) < 3
@@ -1052,7 +1677,7 @@ export function CaptionPreviewModal({
                       <button
                         key={col}
                         type="button"
-                        onClick={() => setStyle((s) => ({ ...s, textColor: col }))}
+                        onClick={() => updateStyle((s) => ({ ...s, textColor: col }))}
                         style={{ backgroundColor: col }}
                         className={`h-4 w-4 rounded-full border ${
                           style.textColor.toUpperCase() === col
@@ -1066,7 +1691,7 @@ export function CaptionPreviewModal({
                       type="color"
                       value={style.textColor}
                       onChange={(e) =>
-                        setStyle((s) => ({ ...s, textColor: e.target.value.toUpperCase() }))
+                        updateStyle((s) => ({ ...s, textColor: e.target.value.toUpperCase() }))
                       }
                       aria-label="Custom text color"
                       className="h-5 w-6 cursor-pointer rounded border border-white/20 bg-transparent p-0"
@@ -1074,18 +1699,9 @@ export function CaptionPreviewModal({
                   </div>
                 </div>
 
-                {/* Outline Color + Width */}
+                {/* Outline Width */}
                 <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-black/30 px-2.5 py-1.5">
                   <span className="text-[11px] text-zinc-300">Outline</span>
-                  <input
-                    type="color"
-                    value={style.outlineColor}
-                    onChange={(e) =>
-                      setStyle((s) => ({ ...s, outlineColor: e.target.value.toUpperCase() }))
-                    }
-                    aria-label="Outline color"
-                    className="h-5 w-6 shrink-0 cursor-pointer rounded border border-white/20 bg-transparent p-0"
-                  />
                   <input
                     type="range"
                     min={0}
@@ -1093,7 +1709,7 @@ export function CaptionPreviewModal({
                     step={0.5}
                     value={style.outlineWidth}
                     onChange={(e) =>
-                      setStyle((s) => ({ ...s, outlineWidth: parseFloat(e.target.value) }))
+                      updateStyle((s) => ({ ...s, outlineWidth: parseFloat(e.target.value) }))
                     }
                     className="mono-slider flex-1"
                   />
@@ -1112,7 +1728,7 @@ export function CaptionPreviewModal({
                     step={0.5}
                     value={style.shadow}
                     onChange={(e) =>
-                      setStyle((s) => ({ ...s, shadow: parseFloat(e.target.value) }))
+                      updateStyle((s) => ({ ...s, shadow: parseFloat(e.target.value) }))
                     }
                     className="mono-slider flex-1"
                   />
@@ -1128,7 +1744,7 @@ export function CaptionPreviewModal({
                       type="checkbox"
                       checked={style.backgroundBox}
                       onChange={(e) =>
-                        setStyle((s) => ({ ...s, backgroundBox: e.target.checked }))
+                        updateStyle((s) => ({ ...s, backgroundBox: e.target.checked }))
                       }
                       className="accent-cyan-400"
                     />
@@ -1140,7 +1756,7 @@ export function CaptionPreviewModal({
                         type="color"
                         value={style.backgroundColor}
                         onChange={(e) =>
-                          setStyle((s) => ({
+                          updateStyle((s) => ({
                             ...s,
                             backgroundColor: e.target.value.toUpperCase(),
                           }))
@@ -1155,7 +1771,7 @@ export function CaptionPreviewModal({
                         step={0.05}
                         value={style.backgroundOpacity}
                         onChange={(e) =>
-                          setStyle((s) => ({
+                          updateStyle((s) => ({
                             ...s,
                             backgroundOpacity: parseFloat(e.target.value),
                           }))
@@ -1174,11 +1790,7 @@ export function CaptionPreviewModal({
         </div>
 
         {/* Footer Actions */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] px-6 py-3.5">
-          <span className="text-xs text-zinc-400">
-            {cues.filter((c) => c.text.trim().length > 0).length} cue(s) • Click any cue to jump playhead
-          </span>
-
+        <div className="flex flex-wrap items-center justify-end gap-3 border-t border-white/[0.08] px-6 py-3.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"

@@ -28,7 +28,7 @@ export function getExportResolution(
   if (aspect === "9:16" || aspect === "9:16+cam") {
     return { width: 1080, height: 1920 };
   }
-  if (aspect === "1:1") {
+  if (aspect === "1:1" || aspect === "1:1+cam") {
     return { width: 1080, height: 1080 };
   }
   const w = sourceWidth && sourceWidth > 16 ? Math.floor(sourceWidth / 2) * 2 : 1920;
@@ -43,7 +43,7 @@ export function getFontSizeBounds(
   if (aspect === "9:16" || aspect === "9:16+cam") {
     return { min: 28, defaultSize: 64, max: 84 };
   }
-  if (aspect === "1:1") {
+  if (aspect === "1:1" || aspect === "1:1+cam") {
     return { min: 26, defaultSize: 54, max: 72 };
   }
   const defaultSize = Math.round(Math.min(76, Math.max(36, playResY * 0.054)));
@@ -80,8 +80,8 @@ export function createDefaultCaptionStyle(
   };
 }
 
-export function defaultWordsPerCueForAspect(aspect: ClipAspectRatio): number {
-  return aspect === "9:16" || aspect === "9:16+cam" ? 3 : 5;
+export function defaultWordsPerCueForAspect(_aspect: ClipAspectRatio): number {
+  return 2;
 }
 
 function endsWithPhrasePunct(word: string): boolean {
@@ -170,9 +170,10 @@ export function chunkTimedWordsToCues(
       (chunk.length >= minWords && (endsWithPhrasePunct(w.text) || nextGap > 0.35));
 
     if (shouldFlush && chunk.length > 0) {
-      const cStart = roundTenths(Math.min(clipDur, Math.max(prevEnd, chunk[0].start)));
+      const maxChunkStart = roundTenths(Math.max(0, clipDur - 0.1));
+      const cStart = roundTenths(Math.min(maxChunkStart, Math.max(prevEnd, chunk[0].start)));
       const cEnd = roundTenths(
-        Math.min(clipDur, Math.max(cStart + 0.2, chunk[chunk.length - 1].end))
+        Math.min(clipDur, Math.max(cStart + 0.1, chunk[chunk.length - 1].end))
       );
       if (cEnd > cStart) {
         cues.push({

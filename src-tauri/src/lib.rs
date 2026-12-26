@@ -98,7 +98,7 @@ impl Default for AppState {
             video_title: Mutex::new(String::new()),
             detected_language: Mutex::new(None),
             selected_language: Mutex::new(None),
-            ignore_other_language: AtomicBool::new(false),
+            ignore_other_language: AtomicBool::new(true),
             total_duration: Mutex::new(0.0),
         }
     }
@@ -722,7 +722,7 @@ async fn start_transcription(
 
     let whisper_choice = WhisperModelChoice::from_model_name(&model);
     let language_mode = normalize_language_mode(language.as_deref());
-    let ignore_other = ignore_other_language.unwrap_or(false);
+    let ignore_other = ignore_other_language.unwrap_or(true);
     state
         .ignore_other_language
         .store(ignore_other, Ordering::SeqCst);
@@ -1447,6 +1447,9 @@ async fn rerun_clip_evaluator(
     let lang_mode = normalize_language_mode(language.as_deref().or(stored_lang.as_deref()));
     let ignore_other =
         ignore_other_language.unwrap_or_else(|| state.ignore_other_language.load(Ordering::SeqCst));
+    state
+        .ignore_other_language
+        .store(ignore_other, Ordering::SeqCst);
     let session_cache_dir = resolve_session_cache_dir();
     let session_id = state.current_session_id.lock().ok().and_then(|g| g.clone());
     let library_root = get_library_root(&state);
@@ -1539,6 +1542,8 @@ async fn rerun_clip_evaluator(
 async fn find_more_clips(
     app: AppHandle,
     state: State<'_, AppState>,
+    language: Option<String>,
+    ignore_other_language: Option<bool>,
 ) -> Result<FindMoreClipsResponse, String> {
     if state.is_processing.load(Ordering::SeqCst) {
         return Err("Wait for current processing to finish before finding more clips.".to_string());
@@ -1552,9 +1557,13 @@ async fn find_more_clips(
     if raw_segments.is_empty() {
         return Err("No transcript loaded to analyze for more clips.".to_string());
     }
-    let ignore_other = state.ignore_other_language.load(Ordering::SeqCst);
+    let ignore_other =
+        ignore_other_language.unwrap_or_else(|| state.ignore_other_language.load(Ordering::SeqCst));
+    state
+        .ignore_other_language
+        .store(ignore_other, Ordering::SeqCst);
     let stored_lang = state.selected_language.lock().ok().and_then(|g| g.clone());
-    let lang_mode = normalize_language_mode(stored_lang.as_deref());
+    let lang_mode = normalize_language_mode(language.as_deref().or(stored_lang.as_deref()));
     let total_duration = state.total_duration.lock().map(|d| *d).unwrap_or(0.0);
     let existing_clips = state.clips.lock().map(|c| c.clone()).unwrap_or_default();
     let exclude_ranges: Vec<(f64, f64)> = existing_clips
@@ -2740,8 +2749,37 @@ fn aspect_suffix(aspect: ClipAspectRatio) -> &'static str {
         ClipAspectRatio::Portrait9x16 => "9x16",
         ClipAspectRatio::Portrait9x16Cam => "9x16_cam",
         ClipAspectRatio::Square1x1 => "1x1",
+        ClipAspectRatio::Square1x1Cam => "1x1_cam",
         ClipAspectRatio::Landscape16x9 => "16x9",
     }
+}
+
+#[tauri::command]
+async fn get_audio_waveform_window(
+    state: State<'_, AppState>,
+    start_sec: f64,
+    end_sec: f64,
+    bars: Option<usize>,
+) -> Result<Vec<f32>, String> {
+    let audio_path = state
+        .audio_path
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|p| p.exists() && p.is_file())
+        .ok_or_else(|| "No audio file loaded in current session.".to_string())?;
+    let bar_count = bars.unwrap_or(140).clamp(16, 400);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::core::audio_dsp::extract_audio_waveform_window(
+            &audio_path,
+            start_sec,
+            end_sec,
+            bar_count,
+        )
+    })
+    .await
+    .map_err(|e| format!("Waveform extraction task error: {}", e))?
 }
 
 #[tauri::command]
@@ -3168,6 +3206,7 @@ pub fn run() {
             if let Ok(mut guard) = state.library_dir.lock() {
                 *guard = lib_dir;
             }
+            core::job_object::init_app_job_object();
             start_background_tool_setup(app.handle().clone());
             Ok(())
         })
@@ -3198,6 +3237,7 @@ pub fn run() {
             format_transcript_txt,
             save_transcript_txt,
             save_transcript_srt,
+            get_audio_waveform_window,
             extract_clip_frame,
             export_clip,
             get_media_stream_url,

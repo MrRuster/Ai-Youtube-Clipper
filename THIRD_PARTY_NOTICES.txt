@@ -1,81 +1,164 @@
-AI YouTube Cliper - Third-Party Notices & Attributions
+AI YouTube Clipper - Third-Party Notices & Attributions
 =======================================================
 
-This software incorporates or relies upon the following open-source libraries,
-external CLI tools, models, and assets. Each component remains subject to its
-respective license terms.
+AI YouTube Clipper itself is proprietary software (Copyright (c) 2026 Mr Rust.
+All rights reserved. See LICENSE). The third-party libraries, tools, models,
+and font assets below remain subject to their respective licenses.
 
-1. Rust Crates (src-tauri/Cargo.toml)
--------------------------------------
+1. Rust Dependencies (src-tauri/Cargo.toml)
+-------------------------------------------
 - tauri (v2) — Apache-2.0 OR MIT (https://github.com/tauri-apps/tauri)
 - tauri-build (v2) — Apache-2.0 OR MIT (https://github.com/tauri-apps/tauri)
 - tauri-plugin-opener (v2) — Apache-2.0 OR MIT (https://github.com/tauri-apps/plugins-workspace)
-- serde (1.0.229) — MIT OR Apache-2.0 (https://github.com/serde-rs/serde)
-- serde_json (1.0.154) — MIT OR Apache-2.0 (https://github.com/serde-rs/json)
-- chrono (0.4.45) — MIT OR Apache-2.0 (https://github.com/chronotope/chrono)
-- arboard (3.7.0) — MIT OR Apache-2.0 (https://github.com/1Password/arboard)
-- rfd (0.18.0) — MIT (https://github.com/PolyMeilex/rfd)
-- sha2 (0.11.3) — MIT OR Apache-2.0 (https://github.com/RustCrypto/hashes)
-- ureq (2.12) — MIT OR Apache-2.0 (https://github.com/algesten/ureq)
-- zip (2.2) — MIT (https://github.com/zip-rs/zip2)
+- serde — MIT OR Apache-2.0 (https://github.com/serde-rs/serde)
+- serde_json — MIT OR Apache-2.0 (https://github.com/serde-rs/json)
+- chrono — MIT OR Apache-2.0 (https://github.com/chronotope/chrono)
+- arboard — MIT OR Apache-2.0 (https://github.com/1Password/arboard)
+- rfd — MIT (https://github.com/PolyMeilex/rfd)
+- sha2 — MIT OR Apache-2.0 (https://github.com/RustCrypto/hashes)
+- ureq — MIT OR Apache-2.0 (https://github.com/algesten/ureq)
+- zip — MIT (https://github.com/zip-rs/zip2)
 
-2. Frontend npm Packages (package.json)
----------------------------------------
-- react (^19.1.0) — MIT (https://react.dev)
-- react-dom (^19.1.0) — MIT (https://react.dev)
-- framer-motion (^12.6.0) — MIT (https://www.framer.com/motion/)
-- lucide-react (^0.487.0) — ISC (https://lucide.dev)
-- @tauri-apps/api (^2.5.0) — Apache-2.0 OR MIT (https://github.com/tauri-apps/tauri)
-- @tauri-apps/plugin-opener (^2.7.3) — MIT OR Apache-2.0
-- @tauri-apps/cli (^2.5.0) — Apache-2.0 OR MIT
-- typescript (^5.8.2) — Apache-2.0 (https://www.typescriptlang.org)
-- vite (^6.2.0) — MIT (https://vite.dev)
-- @vitejs/plugin-react (^4.4.0) — MIT
-- tailwindcss (^3.4.17) — MIT (https://tailwindcss.com)
-- postcss (^8.5.3) — MIT (https://postcss.org)
-- autoprefixer (^10.4.21) — MIT
-- @types/react (^19.1.0) — MIT
-- @types/react-dom (^19.1.0) — MIT
+2. Frontend Packages (package.json)
+-----------------------------------
+- react / react-dom — MIT (https://react.dev)
+- framer-motion — MIT (https://www.framer.com/motion/)
+- lucide-react — ISC (https://lucide.dev)
+- @tauri-apps/api, @tauri-apps/plugin-opener, @tauri-apps/cli — Apache-2.0 OR MIT
+- typescript — Apache-2.0 (https://www.typescriptlang.org)
+- vite, @vitejs/plugin-react — MIT (https://vite.dev)
+- tailwindcss, postcss, autoprefixer — MIT (https://tailwindcss.com)
+- @types/react, @types/react-dom — MIT
 
-3. Python Worker Dependencies (workers/*.py)
---------------------------------------------
+3. Python Dependencies (requirements.txt)
+-----------------------------------------
 - faster-whisper — MIT (https://github.com/SYSTRAN/faster-whisper)
 - ctranslate2 — MIT (https://github.com/OpenNMT/CTranslate2)
 - numpy — BSD-3-Clause (https://numpy.org)
-- torch — BSD-3-Clause (https://pytorch.org)
-- torch-directml (optional, AMD DirectML) — MIT (https://github.com/microsoft/DirectML)
-- onnxruntime / onnxruntime-gpu / onnxruntime-directml — MIT (https://onnxruntime.ai)
 - av (PyAV) — BSD-3-Clause (https://pyav.basswood-io.com)
+- onnxruntime / onnxruntime-gpu / onnxruntime-directml — MIT (https://onnxruntime.ai)
+- torch — BSD-3-Clause (https://pytorch.org)
+- indic-transliteration — MIT (https://github.com/indic-transliteration/indic_transliteration_py)
+- huggingface-hub — Apache-2.0 (https://github.com/huggingface/huggingface_hub)
 - openai-whisper (optional fallback) — MIT (https://github.com/openai/whisper)
 - optimum (optional fallback) — Apache-2.0 (https://github.com/huggingface/optimum)
-- transformers (optional fallback) — Apache-2.0 (https://github.com/huggingface/transformers)
+- torch-directml (optional fallback) — MIT (https://github.com/microsoft/DirectML)
 
-4. External CLI Tools (Resolved from PATH or Auto-Downloaded to bin/)
----------------------------------------------------------------------
-- FFmpeg & FFprobe (via BtbN/FFmpeg-Builds `win64-lgpl` builds) — LGPL v2.1+ / GPL depending on build configuration (https://ffmpeg.org, https://github.com/BtbN/FFmpeg-Builds)
-- yt-dlp — Unlicense (https://github.com/yt-dlp/yt-dlp)
+4. External Tools & Runtimes (Resolved Locally or Downloaded on Demand)
+-----------------------------------------------------------------------
+- FFmpeg & FFprobe (BtbN/FFmpeg-Builds win64-lgpl) — LGPL v2.1+
+  https://ffmpeg.org | https://github.com/BtbN/FFmpeg-Builds
+- yt-dlp — Unlicense
+  https://github.com/yt-dlp/yt-dlp
+- llama.cpp (ggml-org/llama.cpp Windows CUDA runtime) — MIT License
+  https://github.com/ggml-org/llama.cpp
+  (Runtime archives may include LLVM OpenMP / libomp under Apache-2.0 WITH LLVM-exception
+  and NVIDIA CUDA Runtime redistributables subject to NVIDIA's End User License Agreement.)
 
-5. AI Models & Fonts
---------------------
-- WeSpeaker ResNet34 ONNX (`wespeaker_en_voxceleb_resnet34_LM.onnx`):
-  * Model & Packaging Credits: Pretrained VoxCeleb ResNet34 LM speaker-embedding
-    model by WeSpeaker (`https://github.com/wenet-e2e/wespeaker`), converted and
-    packaged in ONNX format by `k2-fsa/sherpa-onnx`
-    (`https://github.com/k2-fsa/sherpa-onnx`).
-  * Upstream Source References:
-    - `https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx`
-    - `https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM`
-    - `https://github.com/wenet-e2e/wespeaker`
-  * Licenses:
-    - Pretrained model weights: Creative Commons Attribution 4.0 International
-      (CC BY 4.0) — `https://creativecommons.org/licenses/by/4.0/`
-    - Model architecture, export tooling, and sherpa-onnx packaging:
-      Apache License 2.0 — `https://www.apache.org/licenses/LICENSE-2.0`
-  * Usage & Format Note: Downloaded on demand into `workers/models/` in ONNX
-    (`.onnx`) format and executed via ONNX Runtime with the pretrained weights
-    left strictly unmodified (no retraining, fine-tuning, or weight edits).
-  * Non-Endorsement Statement: The WeSpeaker authors, `k2-fsa/sherpa-onnx`
-    maintainers, and upstream licensors do not endorse, approve, or sponsor
-    AI YouTube Cliper or any output produced with it.
-- Whisper speech recognition models (downloaded on demand via `faster-whisper` / Hugging Face Hub) — MIT (OpenAI Whisper weights / Systran CTranslate2 conversions)
-- Inter typeface (`public/fonts/Inter.ttf`, `public/fonts/Inter-Regular.ttf`, `public/fonts/Inter-SemiBold.ttf`, `public/fonts/Inter-Bold.ttf`, `src-tauri/fonts/Inter-Regular.ttf`, `src-tauri/fonts/Inter-SemiBold.ttf`, `src-tauri/fonts/Inter-Bold.ttf`) — Copyright 2020 The Inter Project Authors — SIL Open Font License 1.1 (https://rsms.me/inter/)
+5. AI Models (Downloaded on Demand, Unmodified)
+-----------------------------------------------
+- Gemma 4 GGUF weights (unsloth/gemma-4-E4B-it-GGUF / unsloth/gemma-4-E2B-it-GGUF)
+  — Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+  Source: https://huggingface.co/unsloth
+- Whisper speech recognition models (via faster-whisper / Hugging Face Hub)
+  — MIT License (OpenAI Whisper weights / Systran CTranslate2 conversions)
+- WeSpeaker ResNet34 ONNX (wespeaker_en_voxceleb_resnet34_LM.onnx)
+  * Pretrained weights by WeSpeaker (https://github.com/wenet-e2e/wespeaker),
+    converted and packaged in ONNX format by k2-fsa/sherpa-onnx
+    (https://github.com/k2-fsa/sherpa-onnx).
+  * Weights License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+    https://creativecommons.org/licenses/by/4.0/
+  * Architecture / Packaging License: Apache License 2.0
+    https://www.apache.org/licenses/LICENSE-2.0
+  * Used strictly unmodified. Upstream authors do not endorse or sponsor this software.
+
+6. Bundled Font Asset — Inter (SIL Open Font License 1.1)
+---------------------------------------------------------
+Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+https://openfontlicense.org
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded,
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and licenses must
+remain together with each derivative work.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the Copyright Holder(s) copyright notice,
+the list of conditions and the following disclaimer.
+
+"Modified Version" refers to any derivative of the Original Version
+performed by modifying the Original Version or by renaming the Original
+Version or by adding to or modifying the original declaration(s) of
+the Original Version.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of the Font Software, to use, study, copy, merge, embed, modify, redistribute,
+and sell modified and unmodified copies of the Font Software, subject to the
+following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES
+OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE FONT SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.

@@ -105,7 +105,25 @@ export interface AudioPeak {
   streamer_confidence?: number | null;
 }
 
-export type ClipAspectRatio = "9:16" | "9:16+cam" | "1:1" | "16:9";
+export type BaseClipAspectRatio = "16:9" | "9:16" | "1:1";
+
+export type ClipAspectRatio = "9:16" | "9:16+cam" | "1:1" | "1:1+cam" | "16:9";
+
+export function getBaseAspectRatio(ratio: ClipAspectRatio): BaseClipAspectRatio {
+  if (ratio === "9:16+cam") return "9:16";
+  if (ratio === "1:1+cam") return "1:1";
+  return ratio;
+}
+
+export function combineAspectWithCam(
+  base: BaseClipAspectRatio,
+  includeCam: boolean
+): ClipAspectRatio {
+  if (!includeCam) return base;
+  if (base === "9:16") return "9:16+cam";
+  if (base === "1:1") return "1:1+cam";
+  return "16:9";
+}
 
 export type WebcamPosition = "top_left" | "mid_left" | "bottom_left";
 

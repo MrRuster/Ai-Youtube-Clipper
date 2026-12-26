@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Clapperboard, Loader2, Move, RotateCcw, X } from "lucide-react";
 import {
-  formatSeconds,
+  type ClipAspectRatio,
   type ClipFramePreview,
   type WebcamCropRect,
 } from "../types";
@@ -11,6 +11,7 @@ interface WebcamCropModalProps {
   open: boolean;
   clipTitle: string;
   startSec: number;
+  aspectRatio?: ClipAspectRatio;
   loading: boolean;
   error: string | null;
   frame: ClipFramePreview | null;
@@ -70,8 +71,7 @@ function clampFreeformCrop(candidate: WebcamCropRect): WebcamCropRect {
 
 export function WebcamCropModal({
   open,
-  clipTitle,
-  startSec,
+  aspectRatio = "9:16+cam",
   loading,
   error,
   frame,
@@ -79,6 +79,7 @@ export function WebcamCropModal({
   onCancel,
   onConfirm,
 }: WebcamCropModalProps) {
+  const isSquareCam = aspectRatio === "1:1+cam";
   const imgW = frame?.width || 1920;
   const imgH = frame?.height || 1080;
 
@@ -113,7 +114,7 @@ export function WebcamCropModal({
     );
   }, [open, frame, initialCrop]);
 
-  // Draw live 9:16 split preview matching exact GPU center-crop math (zero stretching)
+  // Draw live preview matching exact GPU crop/overlay math (zero stretching)
   const redrawPreview = useCallback(() => {
     const canvas = previewCanvasRef.current;
     const img = loadedImageRef.current;
@@ -123,18 +124,55 @@ export function WebcamCropModal({
     if (!ctx) return;
 
     const cw = canvas.width;
-    const ch = canvas.height; // 180x320 (exact 9:16)
-    const previewCamH = Math.round((cw * camOutH) / 1080);
-    const previewGameH = ch - previewCamH;
-    const gameOutH = 1920 - camOutH;
+    const ch = canvas.height;
 
     ctx.clearRect(0, 0, cw, ch);
 
-    // Top slot: center-crop user's free-form webcam selection to match 1080 : camOutH
     const rawSx = crop.x * img.naturalWidth;
     const rawSy = crop.y * img.naturalHeight;
     const rawSw = Math.max(2, crop.w * img.naturalWidth);
     const rawSh = Math.max(2, crop.h * img.naturalHeight);
+
+    if (isSquareCam) {
+      // Base layer: center-crop gameplay to fill 1080×1080 square
+      const gameSide = Math.min(img.naturalWidth, img.naturalHeight);
+      const gx = (img.naturalWidth - gameSide) / 2;
+      const gy = (img.naturalHeight - gameSide) / 2;
+      ctx.drawImage(img, gx, gy, gameSide, gameSide, 0, 0, cw, ch);
+
+      // Overlay layer: bottom-left corner webcam preserving exact pixel aspect ratio
+      const camAr = rawSw / rawSh;
+      const maxW = (380 / 1080) * cw;
+      const maxH = (300 / 1080) * ch;
+      const margin = (28 / 1080) * cw;
+      let drawW = maxW;
+      let drawH = drawW / camAr;
+      if (drawH > maxH) {
+        drawH = maxH;
+        drawW = drawH * camAr;
+      }
+      const dx = margin;
+      const dy = ch - margin - drawH;
+
+      ctx.save();
+      ctx.shadowColor = "rgba(0,0,0,0.45)";
+      ctx.shadowBlur = 8;
+      ctx.shadowOffsetY = 2;
+      ctx.drawImage(img, rawSx, rawSy, rawSw, rawSh, dx, dy, drawW, drawH);
+      ctx.restore();
+
+      ctx.strokeStyle = "rgba(255,255,255,0.22)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(dx + 0.5, dy + 0.5, Math.max(0, drawW - 1), Math.max(0, drawH - 1));
+      return;
+    }
+
+    // 9:16+cam stacked split preview (180x320)
+    const previewCamH = Math.round((cw * camOutH) / 1080);
+    const previewGameH = ch - previewCamH;
+    const gameOutH = 1920 - camOutH;
+
+    // Top slot: center-crop user's free-form webcam selection to match 1080 : camOutH
     const camTargetAr = 1080 / camOutH;
     const camDrawW = Math.min(rawSw, rawSh * camTargetAr);
     const camDrawH = Math.min(rawSh, rawSw / camTargetAr);
@@ -163,7 +201,7 @@ export function WebcamCropModal({
     // Subtle divider line between cam and gameplay
     ctx.fillStyle = "rgba(255,255,255,0.24)";
     ctx.fillRect(0, previewCamH - 1, cw, 1);
-  }, [crop, camOutH]);
+  }, [crop, camOutH, isSquareCam]);
 
   useEffect(() => {
     if (!frame?.data_url) {
@@ -269,7 +307,6 @@ export function WebcamCropModal({
 
   const cropPxW = Math.round(crop.w * imgW);
   const cropPxH = Math.round(crop.h * imgH);
-  const gameOutH = 1920 - camOutH;
 
   return (
     <AnimatePresence>
@@ -281,26 +318,26 @@ export function WebcamCropModal({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
         >
           <motion.div
+            key={loading ? "loading" : "ready"}
             initial={{ opacity: 0, scale: 0.96, y: 12 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 12 }}
             transition={{ duration: 0.18 }}
-            className="w-full max-w-5xl rounded-3xl glass-capsule p-5 shadow-omnibar"
+            className={
+              loading
+                ? "flex aspect-square w-full max-w-[440px] flex-col rounded-3xl glass-capsule p-5 shadow-omnibar"
+                : "w-full max-w-5xl rounded-3xl glass-capsule p-5 shadow-omnibar"
+            }
           >
             {/* Header */}
-            <div className="flex items-start justify-between gap-3 border-b border-white/[0.08] pb-3.5">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="rounded-full border border-cyan-400/35 bg-cyan-400/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
-                    9:16 with Cam
-                  </span>
-                  <span className="font-mono text-xs text-zinc-300">
-                    Frame @ {formatSeconds(startSec)}
-                  </span>
-                </div>
-                <h3 className="mt-1.5 truncate text-sm font-semibold text-[#F5F5FA]">
-                  Free-Form Webcam Crop — {clipTitle}
+            <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <h3 className="truncate text-sm font-semibold text-[#F5F5FA]">
+                  Webcam Crop
                 </h3>
+                <span className="shrink-0 rounded-full border border-cyan-400/35 bg-cyan-400/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+                  {isSquareCam ? "1:1 with Cam" : "9:16 with Cam"}
+                </span>
               </div>
 
               <button
@@ -315,12 +352,9 @@ export function WebcamCropModal({
 
             {/* Body */}
             {loading ? (
-              <div className="flex flex-col items-center justify-center py-20 text-center">
-                <Loader2 className="h-8 w-8 animate-spin text-cyan-300" />
-                <p className="mt-3 text-sm font-medium text-[#F5F5FA]">
-                  Capturing video frame at {formatSeconds(startSec)}...
-                </p>
-                <p className="mt-1 text-xs text-zinc-300">
+              <div className="flex flex-1 flex-col items-center justify-center gap-6 px-6 pb-3 text-center">
+                <Loader2 className="h-9 w-9 animate-spin text-cyan-300" />
+                <p className="max-w-[280px] text-center text-[15px] font-normal leading-relaxed tracking-[-0.01em] text-zinc-200">
                   Grabbing a single screenshot so you can frame your facecam accurately.
                 </p>
               </div>
@@ -340,7 +374,13 @@ export function WebcamCropModal({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onConfirm({ ...crop, cam_out_h: camOutH })}
+                    onClick={() =>
+                      onConfirm(
+                        isSquareCam
+                          ? { ...crop, cam_out_h: initialCrop?.cam_out_h }
+                          : { ...crop, cam_out_h: camOutH }
+                      )
+                    }
                     className="rounded-full studio-accent-pill px-4 py-1.5 text-xs font-semibold text-white"
                   >
                     Export With Default Crop
@@ -348,7 +388,11 @@ export function WebcamCropModal({
                 </div>
               </div>
             ) : frame ? (
-              <div className="mt-4 grid grid-cols-1 gap-6 lg:grid-cols-[1fr_230px] items-center">
+              <div
+                className={`mt-4 grid grid-cols-1 gap-6 ${
+                  isSquareCam ? "lg:grid-cols-[1fr_244px]" : "lg:grid-cols-[1fr_230px]"
+                } items-center`}
+              >
                 {/* Interactive Free-Form Screenshot Stage */}
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between text-xs text-zinc-300">
@@ -402,88 +446,99 @@ export function WebcamCropModal({
                         {/* 4 Corner Handles */}
                         <div
                           onPointerDown={startResize("nw")}
-                          className="absolute -left-1.5 -top-1.5 h-3.5 w-3.5 cursor-nwse-resize rounded-full border border-black bg-cyan-300"
+                          className="absolute -left-[5px] -top-[5px] h-2.5 w-2.5 cursor-nwse-resize rounded-full border border-black bg-cyan-300"
                         />
                         <div
                           onPointerDown={startResize("ne")}
-                          className="absolute -right-1.5 -top-1.5 h-3.5 w-3.5 cursor-nesw-resize rounded-full border border-black bg-cyan-300"
+                          className="absolute -right-[5px] -top-[5px] h-2.5 w-2.5 cursor-nesw-resize rounded-full border border-black bg-cyan-300"
                         />
                         <div
                           onPointerDown={startResize("sw")}
-                          className="absolute -bottom-1.5 -left-1.5 h-3.5 w-3.5 cursor-nesw-resize rounded-full border border-black bg-cyan-300"
+                          className="absolute -bottom-[5px] -left-[5px] h-2.5 w-2.5 cursor-nesw-resize rounded-full border border-black bg-cyan-300"
                         />
                         <div
                           onPointerDown={startResize("se")}
-                          className="absolute -bottom-1.5 -right-1.5 h-3.5 w-3.5 cursor-nwse-resize rounded-full border border-black bg-cyan-300"
+                          className="absolute -bottom-[5px] -right-[5px] h-2.5 w-2.5 cursor-nwse-resize rounded-full border border-black bg-cyan-300"
                         />
 
-                        {/* 4 Independent Edge Handles */}
+                        {/* 4 Independent Slim Edge Handles (generous invisible hit area) */}
                         <div
                           onPointerDown={startResize("n")}
-                          className="absolute left-1/2 -top-1.5 h-2.5 w-7 -translate-x-1/2 cursor-ns-resize rounded-full border border-black bg-white"
-                        />
+                          className="absolute left-1/2 -top-2 flex h-4 w-8 -translate-x-1/2 cursor-ns-resize items-center justify-center"
+                        >
+                          <span className="h-[4px] w-6 rounded-full border border-black/80 bg-white" />
+                        </div>
                         <div
                           onPointerDown={startResize("s")}
-                          className="absolute left-1/2 -bottom-1.5 h-2.5 w-7 -translate-x-1/2 cursor-ns-resize rounded-full border border-black bg-white"
-                        />
+                          className="absolute left-1/2 -bottom-2 flex h-4 w-8 -translate-x-1/2 cursor-ns-resize items-center justify-center"
+                        >
+                          <span className="h-[4px] w-6 rounded-full border border-black/80 bg-white" />
+                        </div>
                         <div
                           onPointerDown={startResize("w")}
-                          className="absolute -left-1.5 top-1/2 h-7 w-2.5 -translate-y-1/2 cursor-ew-resize rounded-full border border-black bg-white"
-                        />
+                          className="absolute -left-2 top-1/2 flex h-8 w-4 -translate-y-1/2 cursor-ew-resize items-center justify-center"
+                        >
+                          <span className="h-6 w-[4px] rounded-full border border-black/80 bg-white" />
+                        </div>
                         <div
                           onPointerDown={startResize("e")}
-                          className="absolute -right-1.5 top-1/2 h-7 w-2.5 -translate-y-1/2 cursor-ew-resize rounded-full border border-black bg-white"
-                        />
+                          className="absolute -right-2 top-1/2 flex h-8 w-4 -translate-y-1/2 cursor-ew-resize items-center justify-center"
+                        >
+                          <span className="h-6 w-[4px] rounded-full border border-black/80 bg-white" />
+                        </div>
                       </div>
                     </div>
                   </div>
                 </div>
 
-                {/* Live 9:16 Dynamic Split Preview + Optional Cam Height Slider */}
+                {/* Live Output Preview + Optional Cam Height Slider */}
                 <div className="flex flex-col items-center space-y-2.5">
                   <span className="font-mono text-[11px] font-semibold text-zinc-300">
-                    Live 9:16 Preview
+                    {isSquareCam ? "Live 1:1 Preview" : "Live 9:16 Preview"}
                   </span>
                   <div className="overflow-hidden rounded-2xl border border-white/[0.14] bg-black shadow-glass">
                     <canvas
                       ref={previewCanvasRef}
-                      width={180}
-                      height={320}
-                      className="block h-[320px] w-[180px]"
+                      width={isSquareCam ? 220 : 180}
+                      height={isSquareCam ? 220 : 320}
+                      className={
+                        isSquareCam
+                          ? "block h-[220px] w-[220px]"
+                          : "block h-[320px] w-[180px]"
+                      }
                     />
                   </div>
-                  <span className="font-mono text-[10px] text-zinc-300">
-                    Cam 1080×{camOutH} • Game 1080×{gameOutH}
-                  </span>
 
-                  <label className="w-full space-y-1 rounded-2xl border border-white/[0.08] bg-black/35 px-3 py-2">
-                    <div className="flex items-center justify-between font-mono text-[10px] text-zinc-300">
-                      <span>Cam Height</span>
-                      <button
-                        type="button"
-                        onClick={() => setCamOutH(computeNaturalCamOutH(crop, imgW, imgH))}
-                        className="text-zinc-400 hover:text-white"
-                        title="Match webcam selection's natural aspect ratio"
-                      >
-                        Auto
-                      </button>
-                    </div>
-                    <input
-                      type="range"
-                      min={MIN_CAM_OUT_H}
-                      max={MAX_CAM_OUT_H}
-                      step={2}
-                      value={camOutH}
-                      onChange={(e) =>
-                        setCamOutH(roundEvenClamped(parseInt(e.target.value, 10), MIN_CAM_OUT_H, MAX_CAM_OUT_H))
-                      }
-                      aria-label="Webcam split height"
-                      style={{
-                        background: `linear-gradient(to right, #ffffff ${((camOutH - MIN_CAM_OUT_H) / (MAX_CAM_OUT_H - MIN_CAM_OUT_H)) * 100}%, rgba(255,255,255,0.2) ${((camOutH - MIN_CAM_OUT_H) / (MAX_CAM_OUT_H - MIN_CAM_OUT_H)) * 100}%)`,
-                      }}
-                      className="mono-slider w-full"
-                    />
-                  </label>
+                  {!isSquareCam && (
+                    <label className="w-full space-y-1 rounded-2xl border border-white/[0.08] bg-black/35 px-3 py-2">
+                      <div className="flex items-center justify-between font-mono text-[10px] text-zinc-300">
+                        <span>Cam Height</span>
+                        <button
+                          type="button"
+                          onClick={() => setCamOutH(computeNaturalCamOutH(crop, imgW, imgH))}
+                          className="text-zinc-400 hover:text-white"
+                          title="Match webcam selection's natural aspect ratio"
+                        >
+                          Auto
+                        </button>
+                      </div>
+                      <input
+                        type="range"
+                        min={MIN_CAM_OUT_H}
+                        max={MAX_CAM_OUT_H}
+                        step={2}
+                        value={camOutH}
+                        onChange={(e) =>
+                          setCamOutH(roundEvenClamped(parseInt(e.target.value, 10), MIN_CAM_OUT_H, MAX_CAM_OUT_H))
+                        }
+                        aria-label="Webcam split height"
+                        style={{
+                          background: `linear-gradient(to right, #ffffff ${((camOutH - MIN_CAM_OUT_H) / (MAX_CAM_OUT_H - MIN_CAM_OUT_H)) * 100}%, rgba(255,255,255,0.2) ${((camOutH - MIN_CAM_OUT_H) / (MAX_CAM_OUT_H - MIN_CAM_OUT_H)) * 100}%)`,
+                        }}
+                        className="mono-slider w-full"
+                      />
+                    </label>
+                  )}
                 </div>
               </div>
             ) : null}
@@ -500,7 +555,13 @@ export function WebcamCropModal({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onConfirm({ ...crop, cam_out_h: camOutH })}
+                  onClick={() =>
+                    onConfirm(
+                      isSquareCam
+                        ? { ...crop, cam_out_h: initialCrop?.cam_out_h }
+                        : { ...crop, cam_out_h: camOutH }
+                    )
+                  }
                   className="inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-5 py-2 text-xs font-semibold text-white shadow-[0_0_24px_-6px_rgba(236,72,153,0.75)] transition-transform hover:scale-[1.02]"
                 >
                   <Clapperboard className="h-3.5 w-3.5" />

@@ -83,6 +83,8 @@ pub enum ClipAspectRatio {
     Portrait9x16Cam,
     #[serde(rename = "1:1")]
     Square1x1,
+    #[serde(rename = "1:1+cam")]
+    Square1x1Cam,
     #[serde(rename = "16:9")]
     Landscape16x9,
 }

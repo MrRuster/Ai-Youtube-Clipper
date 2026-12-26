@@ -18,7 +18,10 @@ import {
 } from "lucide-react";
 import {
   LANGUAGE_MODES,
+  combineAspectWithCam,
+  getBaseAspectRatio,
   isYouTubeUrl,
+  type BaseClipAspectRatio,
   type ClipAspectRatio,
   type ClipCandidate,
   type LanguageMode,
@@ -61,6 +64,9 @@ interface AutoClipsViewProps {
   reviewedClipIds: Set<string>;
   newlyAddedClipIds: Set<string>;
   clipEdits: Record<string, ClipTrimEdit>;
+  defaultAspectRatio?: BaseClipAspectRatio;
+  defaultIncludeCam?: boolean;
+  defaultBurnCaptions?: boolean;
   onUpdateClipEdit: (clipId: string, patch: Partial<ClipTrimEdit>) => void;
   onToggleReviewedClip: (clipId: string) => void;
   onFindMoreClips: () => void;
@@ -72,6 +78,7 @@ interface AutoClipsViewProps {
   onPlayClip: (clipId: string, startSec: number, endSec: number) => void;
   onPauseAudio: () => void;
   onScrubAudio: (clipId: string, targetSec: number) => void;
+  onResetPlayhead?: (clipId: string, targetSec: number) => void;
   onStepAudio: (clipId: string, deltaSec: number, fallbackAnchorSec: number) => void;
   onOpenYouTube: (startSec: number) => void;
   onExportClip: (
@@ -113,6 +120,9 @@ export function AutoClipsView({
   reviewedClipIds,
   newlyAddedClipIds,
   clipEdits,
+  defaultAspectRatio = "9:16",
+  defaultIncludeCam = false,
+  defaultBurnCaptions = false,
   onUpdateClipEdit,
   onToggleReviewedClip,
   onFindMoreClips,
@@ -124,6 +134,7 @@ export function AutoClipsView({
   onPlayClip,
   onPauseAudio,
   onScrubAudio,
+  onResetPlayhead,
   onStepAudio,
   onOpenYouTube,
   onExportClip,
@@ -227,7 +238,15 @@ export function AutoClipsView({
   };
 
   const getEdit = (clip: ClipCandidate): ClipTrimEdit =>
-    clipEdits[clip.id] ?? { startDelta: 0, endDelta: 0, aspectRatio: "9:16" };
+    clipEdits[clip.id] ?? {
+      startDelta: 0,
+      endDelta: 0,
+      aspectRatio: combineAspectWithCam(
+        getBaseAspectRatio(defaultAspectRatio),
+        defaultIncludeCam
+      ),
+      burnCaptions: defaultBurnCaptions,
+    };
 
   const isCompactNav = navLayout === "left";
   const pillHeight = isCompactNav ? "h-10" : "h-11";
@@ -609,6 +628,7 @@ export function AutoClipsView({
                       audioPositionSecs={audioPositionSecs}
                       exportingClipIds={exportingClipIds}
                       isNew={newlyAddedClipIds.has(clip.id)}
+                      defaultIncludeCam={defaultIncludeCam}
                       selectable={!isProcessing}
                       selected={validSelectedIds.has(clip.id)}
                       onToggleSelect={handleToggleSelectClip}
@@ -646,6 +666,7 @@ export function AutoClipsView({
                       onPlayClip={onPlayClip}
                       onPauseAudio={onPauseAudio}
                       onScrubAudio={onScrubAudio}
+                      onResetPlayhead={onResetPlayhead}
                       onStepAudio={onStepAudio}
                       onOpenYouTube={onOpenYouTube}
                       onExportClip={onExportClip}

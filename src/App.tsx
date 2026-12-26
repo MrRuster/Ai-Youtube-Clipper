@@ -17,6 +17,7 @@ import { LeftCornerNav, TopNav } from "./components/TopNav";
 import { CommandOmnibar } from "./components/CommandOmnibar";
 import { TranscriptView } from "./components/TranscriptView";
 import { AutoClipsView, type ClipTrimEdit } from "./components/AutoClipsView";
+import { computeTrimmedBounds } from "./components/ClipCard";
 import { StorageView } from "./components/StorageView";
 import { CustomClipsView } from "./components/CustomClipsView";
 import { LogsView } from "./components/LogsView";
@@ -31,14 +32,17 @@ import {
   buildFullTranscriptText,
   buildMergedTranscript,
   buildYouTubeTimestampUrl,
+  combineAspectWithCam,
   convertSegmentsToHinglish,
   formatTranscriptLineText,
+  getBaseAspectRatio,
   normalizeLanguageMode,
   type AppSettings,
   type AppTheme,
   type AppUpdateReport,
   type AttachCustomMediaResponse,
   type AudioPeak,
+  type BaseClipAspectRatio,
   type CaptionStyleConfig,
   type ClipAspectRatio,
   type ClipCandidate,
@@ -71,6 +75,49 @@ import {
 const THEME_STORAGE_KEY = "ai_youtube_cliper_theme_v1";
 const NAV_LAYOUT_STORAGE_KEY = "ai_youtube_cliper_nav_layout_v1";
 const LOAD_THUMBNAILS_STORAGE_KEY = "ai_youtube_cliper_load_thumbnails_v1";
+const DEFAULT_ASPECT_RATIO_STORAGE_KEY = "yttcliper.defaultAspectRatio.v1";
+const DEFAULT_INCLUDE_CAM_STORAGE_KEY = "yttcliper.defaultIncludeCam.v1";
+const DEFAULT_BURN_CAPTIONS_STORAGE_KEY = "yttcliper.defaultBurnCaptions.v1";
+const VALID_ASPECT_RATIOS: ClipAspectRatio[] = [
+  "16:9",
+  "9:16",
+  "9:16+cam",
+  "1:1",
+  "1:1+cam",
+];
+
+function loadSavedDefaultAspectRatio(): BaseClipAspectRatio {
+  try {
+    const raw = window.localStorage.getItem(DEFAULT_ASPECT_RATIO_STORAGE_KEY);
+    return VALID_ASPECT_RATIOS.includes(raw as ClipAspectRatio)
+      ? getBaseAspectRatio(raw as ClipAspectRatio)
+      : "9:16";
+  } catch {
+    return "9:16";
+  }
+}
+
+function loadSavedDefaultIncludeCam(): boolean {
+  try {
+    const raw = window.localStorage.getItem(DEFAULT_INCLUDE_CAM_STORAGE_KEY);
+    if (raw === "true" || raw === "false") {
+      return raw === "true";
+    }
+    const legacyRatio = window.localStorage.getItem(DEFAULT_ASPECT_RATIO_STORAGE_KEY);
+    return legacyRatio === "9:16+cam";
+  } catch {
+    return false;
+  }
+}
+
+function loadSavedDefaultBurnCaptions(): boolean {
+  try {
+    const raw = window.localStorage.getItem(DEFAULT_BURN_CAPTIONS_STORAGE_KEY);
+    return raw === "true";
+  } catch {
+    return false;
+  }
+}
 
 function loadSavedTheme(): AppTheme {
   try {
@@ -108,6 +155,27 @@ export function App() {
   useEffect(() => {
     loadThumbnailsRef.current = loadThumbnails;
   }, [loadThumbnails]);
+  const [defaultAspectRatio, setDefaultAspectRatio] = useState<BaseClipAspectRatio>(() =>
+    loadSavedDefaultAspectRatio()
+  );
+  const defaultAspectRatioRef = useRef<BaseClipAspectRatio>(defaultAspectRatio);
+  useEffect(() => {
+    defaultAspectRatioRef.current = defaultAspectRatio;
+  }, [defaultAspectRatio]);
+  const [defaultIncludeCam, setDefaultIncludeCam] = useState<boolean>(() =>
+    loadSavedDefaultIncludeCam()
+  );
+  const defaultIncludeCamRef = useRef<boolean>(defaultIncludeCam);
+  useEffect(() => {
+    defaultIncludeCamRef.current = defaultIncludeCam;
+  }, [defaultIncludeCam]);
+  const [defaultBurnCaptions, setDefaultBurnCaptions] = useState<boolean>(() =>
+    loadSavedDefaultBurnCaptions()
+  );
+  const defaultBurnCaptionsRef = useRef<boolean>(defaultBurnCaptions);
+  useEffect(() => {
+    defaultBurnCaptionsRef.current = defaultBurnCaptions;
+  }, [defaultBurnCaptions]);
 
   // Media source & engine
   const [urlInput, setUrlInput] = useState("");
@@ -155,11 +223,12 @@ export function App() {
   const [clips, setClips] = useState<ClipCandidate[]>([]);
   const [exportingClipIds, setExportingClipIds] = useState<Set<string>>(() => new Set());
 
-  // Interactive 9:16 with Cam modal state
+  // Interactive 9:16 / 1:1 with Cam modal state
   const [camModalPending, setCamModalPending] = useState<{
     clip: ClipCandidate;
     startSec: number;
     endSec: number;
+    aspectRatio: "9:16+cam" | "1:1+cam";
     webcamPosition: WebcamPosition;
     initialCrop?: WebcamCropRect;
     burnCaptions: boolean;
@@ -177,10 +246,22 @@ export function App() {
   const [reviewedCustomClipIds, setReviewedCustomClipIds] = useState<Set<string>>(() => new Set());
   const [newlyAddedClipIds, setNewlyAddedClipIds] = useState<Set<string>>(() => new Set());
   const [clipEdits, setClipEdits] = useState<Record<string, ClipTrimEdit>>({});
+  const clipsRef = useRef<ClipCandidate[]>([]);
+  const clipEditsRef = useRef<Record<string, ClipTrimEdit>>({});
+  useEffect(() => {
+    clipsRef.current = clips;
+  }, [clips]);
+  useEffect(() => {
+    clipEditsRef.current = clipEdits;
+  }, [clipEdits]);
   const [customClips, setCustomClips] = useState<ClipCandidate[]>([]);
   const [customEdits, setCustomEdits] = useState<Record<string, ClipTrimEdit>>({});
   const customClipsRef = useRef<ClipCandidate[]>([]);
   const customEditsRef = useRef<Record<string, ClipTrimEdit>>({});
+  const totalAudioSecRef = useRef<number>(totalAudioSec);
+  useEffect(() => {
+    totalAudioSecRef.current = totalAudioSec;
+  }, [totalAudioSec]);
 
   // Persistent Library & Thumbnails
   const [libraryOverview, setLibraryOverview] = useState<LibraryOverview | null>(null);
@@ -195,7 +276,7 @@ export function App() {
   // Transcript preferences
   const [includeTimestamps, setIncludeTimestamps] = useState(true);
   const [includePeaks, setIncludePeaks] = useState(true);
-  const [ignoreOtherLanguage, setIgnoreOtherLanguage] = useState(false);
+  const [ignoreOtherLanguage, setIgnoreOtherLanguage] = useState(true);
   const [filteredSegments, setFilteredSegments] = useState<Segment[] | null>(null);
 
   // Singleton HTML5 <audio> playback state (served over local Rust HTTP byte-range server)
@@ -203,6 +284,7 @@ export function App() {
   const pendingSeekRef = useRef<number | null>(null);
   const pendingPlayAfterMetadataRef = useRef<boolean>(false);
   const clipStopAtSecRef = useRef<number | null>(null);
+  const activeClipBoundsRef = useRef<{ clipId: string; startSec: number; endSec: number } | null>(null);
   const [audioPlaying, setAudioPlaying] = useState(false);
   const [audioPositionSecs, setAudioPositionSecs] = useState(0);
   const [activePlayingClipId, setActivePlayingClipId] = useState<string | null>(null);
@@ -1018,6 +1100,67 @@ export function App() {
   }, [pushToast, refreshLogs]);
 
   // Singleton <audio> safe playback helpers
+  const resolveClipBounds = useCallback(
+    (clipId: string): { startSec: number; endSec: number } | null => {
+      const autoClip = clipsRef.current.find((c) => c.id === clipId);
+      if (autoClip) {
+        const edit = clipEditsRef.current[clipId] ?? {
+          startDelta: 0,
+          endDelta: 0,
+          aspectRatio: "9:16" as ClipAspectRatio,
+        };
+        const b = computeTrimmedBounds(autoClip, edit, totalAudioSecRef.current);
+        return { startSec: b.startSec, endSec: b.endSec };
+      }
+      const customClip = customClipsRef.current.find((c) => c.id === clipId);
+      if (customClip) {
+        const edit = customEditsRef.current[clipId] ?? {
+          startDelta: 0,
+          endDelta: 0,
+          aspectRatio: "9:16" as ClipAspectRatio,
+        };
+        const b = computeTrimmedBounds(customClip, edit, totalAudioSecRef.current);
+        return { startSec: b.startSec, endSec: b.endSec };
+      }
+      if (activeClipBoundsRef.current?.clipId === clipId) {
+        return {
+          startSec: activeClipBoundsRef.current.startSec,
+          endSec: activeClipBoundsRef.current.endSec,
+        };
+      }
+      return null;
+    },
+    []
+  );
+
+  const syncActiveClipTrimBounds = useCallback(
+    (clipId: string, nextStart: number, nextEnd: number) => {
+      if (activeClipBoundsRef.current?.clipId !== clipId) return;
+      activeClipBoundsRef.current = { clipId, startSec: nextStart, endSec: nextEnd };
+      clipStopAtSecRef.current = nextEnd;
+      const el = audioRef.current;
+      if (el && el.readyState >= 1) {
+        const cur = el.currentTime;
+        if (cur < nextStart || cur > nextEnd) {
+          const clamped = Math.min(nextEnd, Math.max(nextStart, cur));
+          try {
+            el.currentTime = clamped;
+          } catch {
+            // ignore
+          }
+          setAudioPositionSecs(clamped);
+        }
+      } else {
+        setAudioPositionSecs((prev) =>
+          prev < nextStart || prev > nextEnd
+            ? Math.min(nextEnd, Math.max(nextStart, prev))
+            : prev
+        );
+      }
+    },
+    []
+  );
+
   const safePauseAudio = useCallback(() => {
     try {
       const el = audioRef.current;
@@ -1028,6 +1171,7 @@ export function App() {
       // ignore
     }
     clipStopAtSecRef.current = null;
+    activeClipBoundsRef.current = null;
     setAudioPlaying(false);
     setActivePlayingClipId(null);
   }, []);
@@ -1047,6 +1191,7 @@ export function App() {
     pendingSeekRef.current = null;
     pendingPlayAfterMetadataRef.current = false;
     clipStopAtSecRef.current = null;
+    activeClipBoundsRef.current = null;
     setAudioPlaying(false);
     setAudioPositionSecs(0);
     setActivePlayingClipId(null);
@@ -1062,6 +1207,9 @@ export function App() {
 
       const maxBound = totalAudioSec > 0 ? totalAudioSec : Number.MAX_SAFE_INTEGER;
       const targetSec = Math.min(maxBound, Math.max(0, startSec));
+      if (!clipId || stopAtSec === null) {
+        activeClipBoundsRef.current = null;
+      }
       clipStopAtSecRef.current = stopAtSec;
       setActivePlayingClipId(clipId);
 
@@ -1079,6 +1227,8 @@ export function App() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         reportErrorToBackend("SingletonAudioPlay", msg);
+        activeClipBoundsRef.current = null;
+        clipStopAtSecRef.current = null;
         setAudioPlaying(false);
         setActivePlayingClipId(null);
         pushToast("Playback Error", "error", msg);
@@ -1087,25 +1237,86 @@ export function App() {
     [audioStreamUrl, totalAudioSec, pushToast, reportErrorToBackend]
   );
 
+  const handlePlayClip = useCallback(
+    (clipId: string, startSec: number, endSec: number) => {
+      const safeStart = Math.max(0, startSec);
+      const safeEnd = Math.max(safeStart + 0.1, endSec);
+      const el = audioRef.current;
+      const cur =
+        el && el.readyState >= 1 && activeClipBoundsRef.current?.clipId === clipId
+          ? el.currentTime
+          : activePlayingClipId === clipId
+            ? audioPositionSecs
+            : -1;
+      const seekTo = cur < safeStart || cur >= safeEnd - 0.05 ? safeStart : cur;
+      activeClipBoundsRef.current = { clipId, startSec: safeStart, endSec: safeEnd };
+      void safeSeekAndPlay(seekTo, safeEnd, clipId);
+    },
+    [activePlayingClipId, audioPositionSecs, safeSeekAndPlay]
+  );
+
   const handleScrubAudio = useCallback(
     (clipId: string, targetSec: number) => {
-      // Scrubbing clears the auto-stop boundary so user can freely audition trims
+      const bounds = resolveClipBounds(clipId);
+      if (bounds) {
+        const clamped = Math.min(bounds.endSec, Math.max(bounds.startSec, targetSec));
+        activeClipBoundsRef.current = {
+          clipId,
+          startSec: bounds.startSec,
+          endSec: bounds.endSec,
+        };
+        void safeSeekAndPlay(clamped, bounds.endSec, clipId);
+        return;
+      }
       void safeSeekAndPlay(targetSec, null, clipId);
     },
-    [safeSeekAndPlay]
+    [resolveClipBounds, safeSeekAndPlay]
+  );
+
+  const handleResetClipPlayhead = useCallback(
+    (clipId: string, targetSec: number) => {
+      const bounds = resolveClipBounds(clipId);
+      if (!bounds) return;
+      const { startSec, endSec } = bounds;
+      const clamped = Math.min(endSec, Math.max(startSec, targetSec));
+      activeClipBoundsRef.current = { clipId, startSec, endSec };
+      clipStopAtSecRef.current = endSec;
+      setActivePlayingClipId(clipId);
+      setAudioPositionSecs(clamped);
+      const el = audioRef.current;
+      if (el && el.readyState >= 1) {
+        try {
+          el.currentTime = clamped;
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [resolveClipBounds]
   );
 
   const handleStepAudio = useCallback(
     (clipId: string, deltaSec: number, fallbackAnchorSec: number) => {
+      const bounds = resolveClipBounds(clipId);
       const base =
         activePlayingClipId === clipId
           ? audioPositionSecs
           : fallbackAnchorSec;
+      if (bounds) {
+        const nextSec = Math.min(bounds.endSec, Math.max(bounds.startSec, base + deltaSec));
+        activeClipBoundsRef.current = {
+          clipId,
+          startSec: bounds.startSec,
+          endSec: bounds.endSec,
+        };
+        void safeSeekAndPlay(nextSec, bounds.endSec, clipId);
+        return;
+      }
       const maxBound = totalAudioSec > 0 ? totalAudioSec : Number.MAX_SAFE_INTEGER;
       const nextSec = Math.min(maxBound, Math.max(0, base + deltaSec));
       void safeSeekAndPlay(nextSec, null, clipId);
     },
-    [activePlayingClipId, audioPositionSecs, totalAudioSec, safeSeekAndPlay]
+    [activePlayingClipId, audioPositionSecs, totalAudioSec, resolveClipBounds, safeSeekAndPlay]
   );
 
   const handleToggleSpacebarPlay = useCallback(async () => {
@@ -1117,6 +1328,7 @@ export function App() {
     }
     try {
       clipStopAtSecRef.current = null;
+      activeClipBoundsRef.current = null;
       if (el.readyState >= 1) {
         await el.play();
         setAudioPlaying(true);
@@ -1568,7 +1780,10 @@ export function App() {
     setRelookProgress(0);
     setRelookStatus("Scanning transcript for additional distinct clips...");
     try {
-      const res = await invoke<FindMoreClipsResponse>("find_more_clips");
+      const res = await invoke<FindMoreClipsResponse>("find_more_clips", {
+        language: selectedLanguage,
+        ignoreOtherLanguage,
+      });
       setClips(res.all_clips);
       if (res.added_clips.length > 0) {
         setNewlyAddedClipIds((prev) => {
@@ -1606,7 +1821,7 @@ export function App() {
       setRelookProgress(0);
       setRelookStatus("");
     }
-  }, [pushToast, refreshLibrary, refreshLogs]);
+  }, [selectedLanguage, ignoreOtherLanguage, pushToast, refreshLibrary, refreshLogs]);
 
   const handleToggleReviewedClip = useCallback((clipId: string) => {
     setReviewedClipIds((prev) => {
@@ -1620,12 +1835,82 @@ export function App() {
     });
   }, []);
 
-  const handleUpdateClipEdit = useCallback((clipId: string, patch: Partial<ClipTrimEdit>) => {
-    setClipEdits((prev) => {
-      const cur = prev[clipId] ?? { startDelta: 0, endDelta: 0, aspectRatio: "9:16" };
-      return { ...prev, [clipId]: { ...cur, ...patch } };
-    });
+  const persistDefaultAspectRatio = useCallback((next: BaseClipAspectRatio) => {
+    defaultAspectRatioRef.current = next;
+    setDefaultAspectRatio(next);
+    try {
+      window.localStorage.setItem(DEFAULT_ASPECT_RATIO_STORAGE_KEY, next);
+    } catch {
+      // ignore storage quota errors
+    }
   }, []);
+
+  const persistDefaultIncludeCam = useCallback((next: boolean) => {
+    defaultIncludeCamRef.current = next;
+    setDefaultIncludeCam(next);
+    try {
+      window.localStorage.setItem(DEFAULT_INCLUDE_CAM_STORAGE_KEY, String(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const persistDefaultBurnCaptions = useCallback((next: boolean) => {
+    defaultBurnCaptionsRef.current = next;
+    setDefaultBurnCaptions(next);
+    try {
+      window.localStorage.setItem(DEFAULT_BURN_CAPTIONS_STORAGE_KEY, String(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const handleUpdateClipEdit = useCallback(
+    (clipId: string, patch: Partial<ClipTrimEdit>) => {
+      if (patch.aspectRatio !== undefined) {
+        persistDefaultAspectRatio(getBaseAspectRatio(patch.aspectRatio));
+        if (patch.aspectRatio === "9:16+cam" || patch.aspectRatio === "1:1+cam") {
+          persistDefaultIncludeCam(true);
+        } else if (patch.aspectRatio === "9:16" || patch.aspectRatio === "1:1") {
+          persistDefaultIncludeCam(false);
+        }
+      }
+      if (patch.burnCaptions !== undefined) {
+        persistDefaultBurnCaptions(patch.burnCaptions);
+      }
+      const cur = clipEditsRef.current[clipId] ?? {
+        startDelta: 0,
+        endDelta: 0,
+        aspectRatio: combineAspectWithCam(
+          defaultAspectRatioRef.current,
+          defaultIncludeCamRef.current
+        ),
+        burnCaptions: defaultBurnCaptionsRef.current,
+      };
+      const nextEdit = { ...cur, ...patch };
+      const nextMap = { ...clipEditsRef.current, [clipId]: nextEdit };
+      clipEditsRef.current = nextMap;
+      setClipEdits(nextMap);
+
+      if (patch.startDelta !== undefined || patch.endDelta !== undefined) {
+        const clip = clipsRef.current.find((c) => c.id === clipId);
+        if (clip) {
+          const { startSec, endSec } = computeTrimmedBounds(
+            clip,
+            nextEdit,
+            totalAudioSecRef.current
+          );
+          syncActiveClipTrimBounds(clipId, startSec, endSec);
+        }
+      }
+    },
+    [
+      persistDefaultAspectRatio,
+      persistDefaultIncludeCam,
+      persistDefaultBurnCaptions,
+      syncActiveClipTrimBounds,
+    ]
+  );
 
   const handleAddCustomClips = useCallback(
     (newClips: ClipCandidate[]) => {
@@ -1684,20 +1969,54 @@ export function App() {
 
   const handleUpdateCustomEdit = useCallback(
     (clipId: string, patch: Partial<ClipTrimEdit>) => {
+      if (patch.aspectRatio !== undefined) {
+        persistDefaultAspectRatio(getBaseAspectRatio(patch.aspectRatio));
+        if (patch.aspectRatio === "9:16+cam" || patch.aspectRatio === "1:1+cam") {
+          persistDefaultIncludeCam(true);
+        } else if (patch.aspectRatio === "9:16" || patch.aspectRatio === "1:1") {
+          persistDefaultIncludeCam(false);
+        }
+      }
+      if (patch.burnCaptions !== undefined) {
+        persistDefaultBurnCaptions(patch.burnCaptions);
+      }
       const cur = customEditsRef.current[clipId] ?? {
         startDelta: 0,
         endDelta: 0,
-        aspectRatio: "9:16",
+        aspectRatio: combineAspectWithCam(
+          defaultAspectRatioRef.current,
+          defaultIncludeCamRef.current
+        ),
+        burnCaptions: defaultBurnCaptionsRef.current,
       };
+      const nextEdit = { ...cur, ...patch };
       const nextEdits: Record<string, ClipTrimEdit> = {
         ...customEditsRef.current,
-        [clipId]: { ...cur, ...patch },
+        [clipId]: nextEdit,
       };
       customEditsRef.current = nextEdits;
       setCustomEdits(nextEdits);
       persistSessionCustomClips(activeSessionIdRef.current, customClipsRef.current, nextEdits);
+
+      if (patch.startDelta !== undefined || patch.endDelta !== undefined) {
+        const clip = customClipsRef.current.find((c) => c.id === clipId);
+        if (clip) {
+          const { startSec, endSec } = computeTrimmedBounds(
+            clip,
+            nextEdit,
+            totalAudioSecRef.current
+          );
+          syncActiveClipTrimBounds(clipId, startSec, endSec);
+        }
+      }
     },
-    [persistSessionCustomClips]
+    [
+      persistDefaultAspectRatio,
+      persistDefaultIncludeCam,
+      persistDefaultBurnCaptions,
+      persistSessionCustomClips,
+      syncActiveClipTrimBounds,
+    ]
   );
 
   const handleAttachCustomSource = useCallback(
@@ -1975,7 +2294,12 @@ export function App() {
           title: clip.title,
         });
         if (saved) {
-          const label = aspectRatio === "9:16+cam" ? "9:16 with Cam" : aspectRatio;
+          const label =
+            aspectRatio === "9:16+cam"
+              ? "9:16 with Cam"
+              : aspectRatio === "1:1+cam"
+                ? "1:1 with Cam"
+                : aspectRatio;
           pushToast(`${label} Clip Exported`, "success", saved, 4800);
           void refreshLogs();
         }
@@ -2006,11 +2330,12 @@ export function App() {
       webcamCrop: WebcamCropRect | undefined,
       burnCaptions: boolean
     ) => {
-      if (aspectRatio === "9:16+cam") {
+      if (aspectRatio === "9:16+cam" || aspectRatio === "1:1+cam") {
         setCamModalPending({
           clip,
           startSec,
           endSec,
+          aspectRatio,
           webcamPosition,
           initialCrop: webcamCrop,
           burnCaptions,
@@ -2084,7 +2409,7 @@ export function App() {
           clip: pending.clip,
           startSec: pending.startSec,
           endSec: pending.endSec,
-          aspectRatio: "9:16+cam",
+          aspectRatio: pending.aspectRatio,
           webcamPosition: pending.webcamPosition,
           webcamCrop: crop,
           preloadedFrame,
@@ -2096,7 +2421,7 @@ export function App() {
         pending.clip,
         pending.startSec,
         pending.endSec,
-        "9:16+cam",
+        pending.aspectRatio,
         pending.webcamPosition,
         crop,
         false
@@ -2213,8 +2538,25 @@ export function App() {
           const el = audioRef.current;
           if (!el) return;
           const pos = el.currentTime;
-          if (clipStopAtSecRef.current !== null && pos >= clipStopAtSecRef.current) {
-            setAudioPositionSecs(pos);
+          const activeBounds = activeClipBoundsRef.current;
+          const stopAt = activeBounds ? activeBounds.endSec : clipStopAtSecRef.current;
+          if (activeBounds && pos < activeBounds.startSec - 0.05) {
+            try {
+              el.currentTime = activeBounds.startSec;
+            } catch {
+              // ignore
+            }
+            setAudioPositionSecs(activeBounds.startSec);
+            return;
+          }
+          if (stopAt !== null && pos >= stopAt) {
+            const resetSec = activeBounds ? activeBounds.startSec : stopAt;
+            try {
+              el.currentTime = resetSec;
+            } catch {
+              // ignore
+            }
+            setAudioPositionSecs(resetSec);
             safePauseAudio();
             return;
           }
@@ -2226,6 +2568,7 @@ export function App() {
         }}
         onEnded={() => {
           clipStopAtSecRef.current = null;
+          activeClipBoundsRef.current = null;
           setAudioPlaying(false);
           setActivePlayingClipId(null);
         }}
@@ -2241,6 +2584,8 @@ export function App() {
             reportErrorToBackend("AudioElementError", msg);
             pushToast("Audio Stream Warning", "warning", msg);
           }
+          clipStopAtSecRef.current = null;
+          activeClipBoundsRef.current = null;
           setAudioPlaying(false);
           setActivePlayingClipId(null);
         }}
@@ -2554,6 +2899,9 @@ export function App() {
               reviewedClipIds={reviewedClipIds}
               newlyAddedClipIds={newlyAddedClipIds}
               clipEdits={clipEdits}
+              defaultAspectRatio={defaultAspectRatio}
+              defaultIncludeCam={defaultIncludeCam}
+              defaultBurnCaptions={defaultBurnCaptions}
               onUpdateClipEdit={handleUpdateClipEdit}
               onToggleReviewedClip={handleToggleReviewedClip}
               onFindMoreClips={() => void handleFindMoreClips()}
@@ -2562,11 +2910,10 @@ export function App() {
               onStopProcessing={() => void handleStopTranscription()}
               onDeleteClips={(ids) => void handleDeleteAutoClips(ids)}
               onGoToCustomClips={() => setActiveView("custom")}
-              onPlayClip={(clipId, startSec, endSec) =>
-                void safeSeekAndPlay(startSec, endSec, clipId)
-              }
+              onPlayClip={handlePlayClip}
               onPauseAudio={safePauseAudio}
               onScrubAudio={handleScrubAudio}
+              onResetPlayhead={handleResetClipPlayhead}
               onStepAudio={handleStepAudio}
               onOpenYouTube={(startSec) => void handleOpenYouTube(startSec)}
               onExportClip={(clip, s, e, ratio, camPos, camCrop, burnCaptions) =>
@@ -2615,6 +2962,9 @@ export function App() {
             exportingClipIds={exportingClipIds}
             reviewedClipIds={reviewedCustomClipIds}
             customEdits={customEdits}
+            defaultAspectRatio={defaultAspectRatio}
+            defaultIncludeCam={defaultIncludeCam}
+            defaultBurnCaptions={defaultBurnCaptions}
             onAddCustomClips={handleAddCustomClips}
             onRemoveCustomClip={handleRemoveCustomClip}
             onClearCustomClips={handleClearCustomClips}
@@ -2624,11 +2974,10 @@ export function App() {
             onBrowseLocalSource={handleBrowseCustomSource}
             onGoToStorage={() => setActiveView("storage")}
             onGoToStart={() => setActiveView("input")}
-            onPlayClip={(clipId, startSec, endSec) =>
-              void safeSeekAndPlay(startSec, endSec, clipId)
-            }
+            onPlayClip={handlePlayClip}
             onPauseAudio={safePauseAudio}
             onScrubAudio={handleScrubAudio}
+            onResetPlayhead={handleResetClipPlayhead}
             onStepAudio={handleStepAudio}
             onOpenYouTube={(startSec) => void handleOpenYouTube(startSec)}
             onExportClip={(clip, s, e, ratio, camPos, camCrop, burnCaptions) =>
@@ -2662,9 +3011,10 @@ export function App() {
         )}
       </main>
 
-      {/* Interactive Webcam Placement Modal for 9:16 with Cam */}
+      {/* Interactive Webcam Placement Modal for 9:16 / 1:1 with Cam */}
       <WebcamCropModal
         open={camModalPending !== null}
+        aspectRatio={camModalPending?.aspectRatio ?? "9:16+cam"}
         clipTitle={camModalPending?.clip.title ?? ""}
         startSec={camModalPending?.startSec ?? 0}
         loading={camModalLoading}

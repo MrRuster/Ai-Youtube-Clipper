@@ -21,8 +21,11 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  combineAspectWithCam,
   formatSeconds,
+  getBaseAspectRatio,
   isYouTubeUrl,
+  type BaseClipAspectRatio,
   type ClipAspectRatio,
   type ClipCandidate,
   type NavLayout,
@@ -56,6 +59,9 @@ interface CustomClipsViewProps {
   exportingClipIds: Set<string>;
   reviewedClipIds: Set<string>;
   customEdits: Record<string, ClipTrimEdit>;
+  defaultAspectRatio?: BaseClipAspectRatio;
+  defaultIncludeCam?: boolean;
+  defaultBurnCaptions?: boolean;
   onAddCustomClips: (newClips: ClipCandidate[]) => void;
   onRemoveCustomClip: (clipId: string) => void;
   onClearCustomClips: () => void;
@@ -68,6 +74,7 @@ interface CustomClipsViewProps {
   onPlayClip: (clipId: string, startSec: number, endSec: number) => void;
   onPauseAudio: () => void;
   onScrubAudio: (clipId: string, targetSec: number) => void;
+  onResetPlayhead?: (clipId: string, targetSec: number) => void;
   onStepAudio: (clipId: string, deltaSec: number, fallbackAnchorSec: number) => void;
   onOpenYouTube: (startSec: number) => void;
   onExportClip: (
@@ -106,6 +113,9 @@ export function CustomClipsView({
   exportingClipIds,
   reviewedClipIds,
   customEdits,
+  defaultAspectRatio = "9:16",
+  defaultIncludeCam = false,
+  defaultBurnCaptions = false,
   onAddCustomClips,
   onRemoveCustomClip,
   onClearCustomClips,
@@ -118,6 +128,7 @@ export function CustomClipsView({
   onPlayClip,
   onPauseAudio,
   onScrubAudio,
+  onResetPlayhead,
   onStepAudio,
   onOpenYouTube,
   onExportClip,
@@ -205,7 +216,15 @@ export function CustomClipsView({
   };
 
   const getEdit = (clip: ClipCandidate): ClipTrimEdit =>
-    customEdits[clip.id] ?? { startDelta: 0, endDelta: 0, aspectRatio: "9:16" };
+    customEdits[clip.id] ?? {
+      startDelta: 0,
+      endDelta: 0,
+      aspectRatio: combineAspectWithCam(
+        getBaseAspectRatio(defaultAspectRatio),
+        defaultIncludeCam
+      ),
+      burnCaptions: defaultBurnCaptions,
+    };
 
   const handleParseAndAdd = () => {
     if (!timestampInput.trim()) {
@@ -573,6 +592,7 @@ export function CustomClipsView({
                               audioPlaying={audioPlaying}
                               audioPositionSecs={audioPositionSecs}
                               exportingClipIds={exportingClipIds}
+                              defaultIncludeCam={defaultIncludeCam}
                               onDeleteClip={onRemoveCustomClip}
                               cardClassName={
                                 isReviewed
@@ -611,6 +631,7 @@ export function CustomClipsView({
                               onPlayClip={onPlayClip}
                               onPauseAudio={onPauseAudio}
                               onScrubAudio={onScrubAudio}
+                              onResetPlayhead={onResetPlayhead}
                               onStepAudio={onStepAudio}
                               onOpenYouTube={onOpenYouTube}
                               onExportClip={onExportClip}

@@ -413,6 +413,7 @@ where
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("{}: {}", err_context, e))?;
+    let _ = crate::core::job_object::assign_child_to_app_job(&child);
 
     if let Some(tok) = cancel_token {
         tok.set_child_pid(Some(child.id()));
@@ -733,6 +734,7 @@ impl Downloader {
             let mut child = pip_cmd
                 .spawn()
                 .map_err(|e| format!("Failed to launch pip to update yt-dlp: {}", e))?;
+            let _ = crate::core::job_object::assign_child_to_app_job(&child);
             let stdout_pipe = child.stdout.take();
             let stderr_pipe = child.stderr.take();
 
@@ -1001,6 +1003,7 @@ sys.exit(1)
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to invoke ffmpeg. Ensure FFmpeg is installed and in PATH: {}", e))?;
+        let _ = crate::core::job_object::assign_child_to_app_job(&child);
         cancel_token.set_child_pid(Some(child.id()));
 
         let stderr_pipe = child.stderr.take();

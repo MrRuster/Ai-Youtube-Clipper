@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -175,7 +175,11 @@ impl AppLogger {
                         .iter_mut()
                         .rev()
                         .take(30)
-                        .find(|e| e.event_key.as_deref() == Some(key.as_str()) && e.message == msg)
+                        .find(|e| {
+                            e.event_key.as_deref() == Some(key.as_str())
+                                && e.level == level
+                                && e.message == msg
+                        })
                     {
                         existing.timestamp = timestamp.clone();
                         if details.is_some() {
@@ -253,6 +257,36 @@ impl AppLogger {
         self.entries.lock().map(|l| l.clone()).unwrap_or_default()
     }
 
+    /// Returns entries deduplicated with `LogsView.tsx` (`dedupeEntries`) parity:
+    /// - Consecutive entries with matching `(level, message)` collapse to the latest entry.
+    /// - Keyed entries are deduplicated across the full buffer by `(event_key, level, message)`
+    ///   (keeping the first occurrence), closing the 30-entry insert-time window gap.
+    ///
+    /// Note: `push_cmd_line` already enforces exact parity with `LogsView.tsx`'s `dedupedCmdLogs`
+    /// by dropping consecutive identical `(source, line)` lines on insert.
+    #[allow(dead_code)]
+    pub fn get_entries_deduped(&self) -> Vec<LogEntry> {
+        let entries = self.get_entries();
+        let mut out: Vec<LogEntry> = Vec::with_capacity(entries.len());
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        for item in entries {
+            if let Some(prev) = out.last_mut() {
+                if prev.level == item.level && prev.message == item.message {
+                    *prev = item;
+                    continue;
+                }
+            }
+            if let Some(ref key) = item.event_key {
+                let composite = format!("{}::{}::{}", key, item.level.label(), item.message);
+                if !seen_keys.insert(composite) {
+                    continue;
+                }
+            }
+            out.push(item);
+        }
+        out
+    }
+
     pub fn error_count(&self) -> usize {
         self.entries
             .lock()
@@ -321,5 +355,28 @@ mod tests {
         assert_eq!(lines.len(), 1500);
         assert_eq!(lines.first().unwrap().line, "line 100");
         assert_eq!(lines.last().unwrap().line, "line 1599");
+    }
+
+    #[test]
+    fn test_get_entries_deduped_matches_logs_view_parity() {
+        let logger = AppLogger {
+            entries: Arc::new(Mutex::new(Vec::new())),
+            cmd_lines: Arc::new(Mutex::new(VecDeque::new())),
+            app_handle: Mutex::new(None),
+        };
+        // Same event_key and message with different levels must not collide.
+        logger.log_keyed(LogLevel::Info, "Probe status", None, Some("probe".into()));
+        logger.log_keyed(LogLevel::Warning, "Probe status", None, Some("probe".into()));
+        assert_eq!(logger.get_entries().len(), 2);
+
+        // Push >30 intervening entries so the second identical keyed entry escapes the insert window.
+        for i in 0..32 {
+            logger.log(LogLevel::Info, format!("step {}", i), None);
+        }
+        logger.log_keyed(LogLevel::Info, "Probe status", None, Some("probe".into()));
+        assert_eq!(logger.get_entries().len(), 35);
+
+        let deduped = logger.get_entries_deduped();
+        assert_eq!(deduped.len(), 34);
     }
 }

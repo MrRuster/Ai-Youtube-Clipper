@@ -207,10 +207,6 @@ pub fn resolve_speaker_diarizer_script() -> PathBuf {
     resolve_resource_file(&["workers", "speaker_diarizer.py"])
 }
 
-pub fn resolve_clip_evaluator_script() -> PathBuf {
-    resolve_resource_file(&["workers", "clip_evaluator.py"])
-}
-
 pub fn resolve_requirements_txt() -> PathBuf {
     resolve_resource_file(&["requirements.txt"])
 }
@@ -646,6 +642,7 @@ impl WhisperWorkerRunner {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn Whisper worker process: {}. Is Python in PATH?", e))?;
+        let _ = crate::core::job_object::assign_child_to_app_job(&child);
 
         cancel_token.set_child_pid(Some(child.id()));
 
@@ -968,6 +965,7 @@ impl SpeakerDiarizerRunner {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn speaker diarizer worker: {}", e))?;
+        let _ = crate::core::job_object::assign_child_to_app_job(&child);
         if let Some(tok) = cancel_token {
             tok.set_child_pid(Some(child.id()));
         }
@@ -1108,218 +1106,24 @@ impl ClipEvaluatorRunner {
         local_only: bool,
         min_score: u8,
         exclude_ranges: &[(f64, f64)],
-        session_cache_dir: &Path,
+        _session_cache_dir: &Path,
         cancel_token: Option<&Arc<CancellationToken>>,
         on_status: F,
     ) -> Result<ClipEvaluatorOutcome, String>
     where
         F: FnMut(f32, String),
     {
-        if cancel_token.is_some_and(|t| t.is_cancelled()) {
-            return Err("Cancelled by user".to_string());
-        }
-        std::fs::create_dir_all(session_cache_dir)
-            .map_err(|e| format!("Failed to create cache dir for clip selector: {}", e))?;
-
-        let exclude_json: Vec<[f64; 2]> = exclude_ranges.iter().map(|(a, b)| [*a, *b]).collect();
-        // Transcript-only payload: no audio or peak energy hints are passed to the LLM.
-        let payload = serde_json::json!({
-            "segments": segments,
-            "total_duration": total_duration,
-            "exclude_ranges": exclude_json,
-        });
-        let in_path = session_cache_dir.join("clip_selector_input.json");
-        let out_path = session_cache_dir.join("clip_selector_output.json");
-        let in_bytes = serde_json::to_vec(&payload)
-            .map_err(|e| format!("Failed to serialize transcript for clip selector: {}", e))?;
-        std::fs::write(&in_path, in_bytes)
-            .map_err(|e| format!("Failed to write clip selector input: {}", e))?;
-
-        self.run_worker(
-            "--transcript_json",
-            &in_path,
-            &out_path,
+        crate::core::clip_evaluator::run_clip_selector(
+            segments,
+            total_duration,
             language_mode,
             ignore_other_language,
             local_only,
             min_score,
+            exclude_ranges,
             cancel_token,
             on_status,
         )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_worker<F>(
-        &self,
-        input_flag: &str,
-        in_path: &Path,
-        out_path: &Path,
-        language_mode: &str,
-        ignore_other_language: bool,
-        local_only: bool,
-        min_score: u8,
-        cancel_token: Option<&Arc<CancellationToken>>,
-        mut on_status: F,
-    ) -> Result<ClipEvaluatorOutcome, String>
-    where
-        F: FnMut(f32, String),
-    {
-        let script = resolve_clip_evaluator_script();
-        if !script.exists() {
-            return Err(format!(
-                "Clip evaluator script not found at: {}",
-                script.display()
-            ));
-        }
-
-        let mut cmd = python_command();
-        cmd.arg("-u")
-            .arg(&script)
-            .arg(input_flag)
-            .arg(in_path)
-            .arg("--output")
-            .arg(out_path)
-            .arg("--language")
-            .arg(language_mode)
-            .arg("--ignore_other_language")
-            .arg(if ignore_other_language { "1" } else { "0" })
-            .arg("--min_score")
-            .arg(min_score.clamp(1, 10).to_string());
-        if local_only {
-            cmd.arg("--local_only");
-        }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        AppLogger::emit_cmd_line(
-            "CMD",
-            "info",
-            format!(
-                "python -u \"{}\" {} \"{}\" --language {} --min_score {}{}",
-                script.display(),
-                input_flag,
-                in_path.display(),
-                language_mode,
-                min_score,
-                if local_only { " --local_only" } else { "" }
-            ),
-        );
-        apply_low_priority_no_window(&mut cmd);
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to launch clip evaluator worker: {}", e))?;
-        if let Some(tok) = cancel_token {
-            tok.set_child_pid(Some(child.id()));
-        }
-
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let stderr_handle = thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(s) = stderr_pipe {
-                for line in BufReader::new(s).lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        AppLogger::emit_cmd_line("APP", "stderr", trimmed);
-                        if !buf.is_empty() {
-                            buf.push('\n');
-                        }
-                        buf.push_str(trimmed);
-                    }
-                }
-            }
-            buf
-        });
-
-        let mut final_val: Option<Value> = None;
-        let mut worker_err: Option<String> = None;
-        if let Some(stdout) = stdout_pipe {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if cancel_token.is_some_and(|t| t.is_cancelled()) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(tok) = cancel_token {
-                        tok.set_child_pid(None);
-                    }
-                    let _ = stderr_handle.join();
-                    let _ = std::fs::remove_file(in_path);
-                    let _ = std::fs::remove_file(out_path);
-                    return Err("Cancelled by user".to_string());
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    match val["type"].as_str().unwrap_or("") {
-                        "status" => {
-                            let pct = val["progress"].as_f64().unwrap_or(0.0) as f32;
-                            let msg = val["message"]
-                                .as_str()
-                                .unwrap_or("Evaluating highlight moments...");
-                            AppLogger::emit_cmd_line("APP", "stdout", msg);
-                            on_status(pct, msg.to_string());
-                        }
-                        "result" => {
-                            final_val = Some(val);
-                        }
-                        "error" => {
-                            worker_err = Some(
-                                val["message"]
-                                    .as_str()
-                                    .unwrap_or("Clip evaluator worker error")
-                                    .to_string(),
-                            );
-                        }
-                        _ => {}
-                    }
-                } else {
-                    AppLogger::emit_cmd_line("APP", "stdout", trimmed);
-                }
-            }
-        }
-
-        let status = child
-            .wait()
-            .map_err(|e| format!("Failed waiting for clip evaluator worker: {}", e))?;
-        if let Some(tok) = cancel_token {
-            tok.set_child_pid(None);
-        }
-        let stderr_txt = stderr_handle.join().unwrap_or_default();
-        let _ = std::fs::remove_file(in_path);
-        let _ = std::fs::remove_file(out_path);
-
-        if cancel_token.is_some_and(|t| t.is_cancelled()) {
-            return Err("Cancelled by user".to_string());
-        }
-        if let Some(err) = worker_err {
-            return Err(err);
-        }
-        if !status.success() {
-            return Err(if stderr_txt.trim().is_empty() {
-                "Clip evaluator exited with error".to_string()
-            } else {
-                stderr_txt.trim().to_string()
-            });
-        }
-
-        let val = final_val.ok_or_else(|| "Clip evaluator returned no result".to_string())?;
-        let skipped = val["skipped"].as_bool().unwrap_or(false);
-        let provider = val["provider"].as_str().unwrap_or("none").to_string();
-        let window_count = val["window_count"].as_u64().unwrap_or(0) as usize;
-        let elapsed_secs = val["elapsed_secs"].as_f64().unwrap_or(0.0);
-        let reason = val["reason"].as_str().map(|s| s.to_string());
-        let evaluated_clips: Vec<crate::models::ClipCandidate> =
-            serde_json::from_value(val["clips"].clone()).unwrap_or_default();
-
-        Ok(ClipEvaluatorOutcome {
-            clips: evaluated_clips,
-            provider,
-            window_count,
-            elapsed_secs,
-            skipped,
-            reason,
-        })
     }
 }
 

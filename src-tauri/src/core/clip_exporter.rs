@@ -494,8 +494,33 @@ pub fn compute_cuvid_crop(width: u32, height: u32, aspect: ClipAspectRatio) -> O
             let bottom = (height - side).saturating_sub(top);
             Some((top, bottom, left, right))
         }
-        ClipAspectRatio::Landscape16x9 | ClipAspectRatio::Portrait9x16Cam => None,
+        ClipAspectRatio::Landscape16x9
+        | ClipAspectRatio::Portrait9x16Cam
+        | ClipAspectRatio::Square1x1Cam => None,
     }
+}
+
+/// Computes even overlay dimensions `(out_w, out_h)` for the bottom-left webcam overlay
+/// inside a 1080×1080 `1:1+cam` export, preserving the crop's exact aspect ratio.
+pub fn compute_square_cam_overlay_size(
+    crop: WebcamCropRect,
+    source_dims: Option<(u32, u32)>,
+) -> (u32, u32) {
+    let src_ar = match source_dims {
+        Some((w, h)) if w > 0 && h > 0 => w as f64 / h as f64,
+        _ => 16.0 / 9.0,
+    };
+    let crop_ar = ((crop.w.max(0.01) * src_ar) / crop.h.max(0.01)).clamp(0.4, 2.8);
+    let max_w = 380.0_f64;
+    let max_h = 300.0_f64;
+    let (raw_w, raw_h) = if max_w / crop_ar <= max_h {
+        (max_w, max_w / crop_ar)
+    } else {
+        (max_h * crop_ar, max_h)
+    };
+    let out_w = ((raw_w.round() as u32) & !1).clamp(120, 460);
+    let out_h = ((raw_h.round() as u32) & !1).clamp(96, 360);
+    (out_w, out_h)
 }
 
 /// Builds a Vulkan `libplacebo` GPU-only video filtergraph (`format=vulkan` enforced at input).
@@ -503,6 +528,17 @@ pub fn build_vulkan_libplacebo_filter(
     aspect: ClipAspectRatio,
     webcam_pos: WebcamPosition,
     webcam_crop: Option<WebcamCropRect>,
+) -> String {
+    build_vulkan_libplacebo_filter_for_source(aspect, webcam_pos, webcam_crop, None)
+}
+
+/// Builds a Vulkan `libplacebo` GPU-only video filtergraph using source video dimensions
+/// when available so `1:1+cam` corner overlays match exact source aspect ratios.
+pub fn build_vulkan_libplacebo_filter_for_source(
+    aspect: ClipAspectRatio,
+    webcam_pos: WebcamPosition,
+    webcam_crop: Option<WebcamCropRect>,
+    source_dims: Option<(u32, u32)>,
 ) -> String {
     match aspect {
         ClipAspectRatio::Portrait9x16 => {
@@ -567,6 +603,57 @@ pub fn build_vulkan_libplacebo_filter(
                 game_out_h = game_out_h
             )
         }
+        ClipAspectRatio::Square1x1Cam => {
+            let margin = 28u32;
+            let (cam_w, cam_h, cam_x, cam_y, out_w, out_h) = if let Some(raw_crop) = webcam_crop {
+                let c = sanitize_webcam_crop(raw_crop);
+                let (ow, oh) = compute_square_cam_overlay_size(c, source_dims);
+                let cw_expr = format!("max(2,iw*{w:.6})", w = c.w);
+                let ch_expr = format!("max(2,ih*{h:.6})", h = c.h);
+                let cx_expr = format!("iw*{x:.6}", x = c.x);
+                let cy_expr = format!("ih*{y:.6}", y = c.y);
+                (cw_expr, ch_expr, cx_expr, cy_expr, ow, oh)
+            } else {
+                let cy = match webcam_pos {
+                    WebcamPosition::TopLeft => "0",
+                    WebcamPosition::MidLeft => "(ih-ch)/2",
+                    WebcamPosition::BottomLeft => "ih-ch",
+                };
+                let def_crop = WebcamCropRect {
+                    x: 0.0,
+                    y: 0.62,
+                    w: 0.28,
+                    h: 0.34,
+                    cam_out_h: None,
+                };
+                let (ow, oh) = compute_square_cam_overlay_size(def_crop, source_dims);
+                (
+                    "max(2,min(iw*0.28,ih*0.48))".to_string(),
+                    "max(2,min(iw*0.28,ih*0.48)*7/9)".to_string(),
+                    "0".to_string(),
+                    cy.to_string(),
+                    ow,
+                    oh,
+                )
+            };
+            let pos_x = margin;
+            let pos_y = 1080u32.saturating_sub(out_h + margin);
+
+            format!(
+                "[0:v]format=vulkan,split=2[v_game][v_cam];\
+                 [v_game]libplacebo=w=1080:h=1080:crop_w='min(iw,ih)':crop_h='min(iw,ih)':crop_x='(iw-cw)/2':crop_y='(ih-ch)/2':reset_sar=1:format=rgba[game_pad];\
+                 [v_cam]libplacebo=w=1080:h=1080:crop_w='{cw}':crop_h='{ch}':crop_x='{cx}':crop_y='{cy}':pos_x={pos_x}:pos_y={pos_y}:pos_w={out_w}:pos_h={out_h}:fillcolor=black@0:format=rgba:reset_sar=1[cam_pad];\
+                 [game_pad][cam_pad]libplacebo=inputs=2:w=1080:h=1080:reset_sar=1:format=yuv420p[v]",
+                cw = cam_w,
+                ch = cam_h,
+                cx = cam_x,
+                cy = cam_y,
+                pos_x = pos_x,
+                pos_y = pos_y,
+                out_w = out_w,
+                out_h = out_h
+            )
+        }
     }
 }
 
@@ -585,7 +672,7 @@ pub fn build_cuda_scale_filter(aspect: ClipAspectRatio) -> Option<String> {
             "[0:v]scale_cuda=w=1080:h=1080:interp_algo=lanczos:reset_sar=1:format=nv12,setsar=1[v]"
                 .to_string(),
         ),
-        ClipAspectRatio::Portrait9x16Cam => None,
+        ClipAspectRatio::Portrait9x16Cam | ClipAspectRatio::Square1x1Cam => None,
     }
 }
 
@@ -641,7 +728,7 @@ fn hex_to_ass_color(hex: &str, alpha: u8) -> String {
 pub fn font_size_bounds_for_aspect(aspect: ClipAspectRatio, play_res_y: u32) -> (u32, u32, u32) {
     match aspect {
         ClipAspectRatio::Portrait9x16 | ClipAspectRatio::Portrait9x16Cam => (28, 64, 84),
-        ClipAspectRatio::Square1x1 => (26, 54, 72),
+        ClipAspectRatio::Square1x1 | ClipAspectRatio::Square1x1Cam => (26, 54, 72),
         ClipAspectRatio::Landscape16x9 => {
             let def = ((play_res_y as f64) * 0.054).round().clamp(36.0, 76.0) as u32;
             let min_fs = ((play_res_y as f64) * 0.025).round().clamp(22.0, 36.0) as u32;
@@ -842,7 +929,7 @@ pub fn export_target_resolution(
 ) -> (u32, u32) {
     match aspect {
         ClipAspectRatio::Portrait9x16 | ClipAspectRatio::Portrait9x16Cam => (1080, 1920),
-        ClipAspectRatio::Square1x1 => (1080, 1080),
+        ClipAspectRatio::Square1x1 | ClipAspectRatio::Square1x1Cam => (1080, 1080),
         ClipAspectRatio::Landscape16x9 => {
             if is_audio_only {
                 (1920, 1080)
@@ -942,7 +1029,7 @@ pub fn build_clip_ass_content(
 
     let (min_words, target_words, max_words) = match aspect {
         ClipAspectRatio::Portrait9x16 | ClipAspectRatio::Portrait9x16Cam => (2usize, 3usize, 4usize),
-        ClipAspectRatio::Square1x1 | ClipAspectRatio::Landscape16x9 => (4usize, 5usize, 6usize),
+        ClipAspectRatio::Square1x1 | ClipAspectRatio::Square1x1Cam | ClipAspectRatio::Landscape16x9 => (4usize, 5usize, 6usize),
     };
 
     let mut dialogues: Vec<(f64, f64, String)> = Vec::new();
@@ -1190,7 +1277,7 @@ fn append_ass_to_filtergraph(fg: &str, suffix_before_v: &str) -> String {
 fn build_audio_only_gpu_filter(aspect: ClipAspectRatio, backend: GpuBackend) -> String {
     let (w, h, wave_y) = match aspect {
         ClipAspectRatio::Portrait9x16 | ClipAspectRatio::Portrait9x16Cam => (1080, 1920, 860),
-        ClipAspectRatio::Square1x1 => (1080, 1080, 440),
+        ClipAspectRatio::Square1x1 | ClipAspectRatio::Square1x1Cam => (1080, 1080, 440),
         ClipAspectRatio::Landscape16x9 => (1920, 1080, 440),
     };
     match backend {
@@ -1623,9 +1710,20 @@ fn plan_gpu_pipeline(
                 filter_complex: build_vulkan_libplacebo_filter(aspect, webcam_pos, webcam_crop),
             }
         }
-        (_, _) => GpuMode::VulkanPlacebo {
-            filter_complex: build_vulkan_libplacebo_filter(aspect, webcam_pos, webcam_crop),
-        },
+        (_, _) => {
+            let source_dims = match (probe.width, probe.height) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+                _ => None,
+            };
+            GpuMode::VulkanPlacebo {
+                filter_complex: build_vulkan_libplacebo_filter_for_source(
+                    aspect,
+                    webcam_pos,
+                    webcam_crop,
+                    source_dims,
+                ),
+            }
+        }
     }
 }
 
@@ -1835,6 +1933,7 @@ fn run_ffmpeg_gpu_pass(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch FFmpeg GPU clip export: {}", e))?;
+    let _ = crate::core::job_object::assign_child_to_app_job(&child);
     let stderr_pipe = child.stderr.take();
     let cb_clone = on_download.cloned();
     let max_pct_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
@@ -2027,6 +2126,7 @@ fn export_clip_video_inner(
             ClipAspectRatio::Portrait9x16 => "9:16",
             ClipAspectRatio::Portrait9x16Cam => "9:16 with Cam",
             ClipAspectRatio::Square1x1 => "1:1",
+            ClipAspectRatio::Square1x1Cam => "1:1 with Cam",
             ClipAspectRatio::Landscape16x9 => "16:9",
         };
         let pipeline_lbl = match mode_used {
@@ -2566,6 +2666,34 @@ mod tests {
         assert!(fg.contains("pos_w=1080:pos_h=620"));
         assert!(fg.contains("pos_x=0:pos_y=620:pos_w=1080:pos_h=1300"));
         assert!(fg.contains("1080/1300"));
+    }
+
+    #[test]
+    fn test_square_cam_corner_overlay_filter_even_and_bottom_left() {
+        let crop = WebcamCropRect {
+            x: 0.02,
+            y: 0.62,
+            w: 0.28,
+            h: 0.34,
+            cam_out_h: Some(840), // ignored for 1:1 corner overlay sizing
+        };
+        let (ow, oh) = compute_square_cam_overlay_size(crop, Some((1920, 1080)));
+        assert_eq!(ow % 2, 0);
+        assert_eq!(oh % 2, 0);
+        assert!(ow <= 380 && oh <= 300);
+
+        let fg = build_vulkan_libplacebo_filter_for_source(
+            ClipAspectRatio::Square1x1Cam,
+            WebcamPosition::BottomLeft,
+            Some(crop),
+            Some((1920, 1080)),
+        );
+        let expected_y = 1080 - oh - 28;
+        assert!(fg.contains("w=1080:h=1080"));
+        assert!(fg.contains(&format!(
+            "pos_x=28:pos_y={expected_y}:pos_w={ow}:pos_h={oh}"
+        )));
+        assert!(fg.contains("[game_pad][cam_pad]libplacebo=inputs=2:w=1080:h=1080"));
     }
 
     #[test]

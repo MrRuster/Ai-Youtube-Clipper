@@ -4,9 +4,12 @@ use crate::models::{format_hms, AudioPeak, ClipCandidate, Segment, Word};
 
 const INITIAL_MIN_CLIP_SECS: f64 = 18.0;
 const INITIAL_MAX_CLIP_SECS: f64 = 65.0;
+#[cfg(test)]
 const MORE_MIN_CLIP_SECS: f64 = 12.0;
+#[cfg(test)]
 const MORE_MAX_CLIP_SECS: f64 = 72.0;
 const TARGET_CLIP_SECS: f64 = 38.0;
+#[cfg(test)]
 const MORE_BATCH_LIMIT: usize = 12;
 
 const QUESTION_CUES: &[&str] = &[
@@ -233,8 +236,11 @@ fn window_has_streamer_presence(segs: &[&Segment]) -> bool {
 
 struct RankedCandidate {
     rank_value: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
     uncovered_bonus: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
     script_signal: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
     max_peak: f32,
     clip: ClipCandidate,
 }
@@ -695,6 +701,7 @@ pub fn generate_clip_candidates(
 
 /// Discovers additional non-duplicate clips after the user has reviewed the initial set,
 /// prioritizing uncovered script sections, calmer insights, and alternative segment cuts.
+#[cfg(test)]
 pub fn find_more_clip_candidates(
     segments: &[Segment],
     peaks: &[AudioPeak],
@@ -1249,6 +1256,7 @@ fn overlaps_any(cand: &ClipCandidate, selected: &[ClipCandidate], max_ratio: f64
     max_overlap_ratio_raw(cand.start_sec, cand.end_sec, selected) > max_ratio
 }
 
+#[cfg(test)]
 fn is_near_duplicate(cand: &ClipCandidate, existing: &[ClipCandidate]) -> bool {
     existing.iter().any(|e| {
         e.id == cand.id
