@@ -58,8 +58,9 @@ and font assets below remain subject to their respective licenses.
 5. AI Models (Downloaded on Demand, Unmodified)
 -----------------------------------------------
 - Gemma 4 GGUF weights (unsloth/gemma-4-E4B-it-GGUF / unsloth/gemma-4-E2B-it-GGUF)
-  — Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
-  Source: https://huggingface.co/unsloth
+  * Base models by Google (google/gemma-4-E4B-it / google/gemma-4-E2B-it);
+    GGUF quantizations by Unsloth (https://huggingface.co/unsloth).
+  * License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
 - Whisper speech recognition models (via faster-whisper / Hugging Face Hub)
   — MIT License (OpenAI Whisper weights / Systran CTranslate2 conversions)
 - WeSpeaker ResNet34 ONNX (wespeaker_en_voxceleb_resnet34_LM.onnx)

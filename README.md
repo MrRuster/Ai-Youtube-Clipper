@@ -14,9 +14,43 @@
 
 ---
 
-## Preview
+## Screenshots
 
-![AI YouTube Clipper — Start Tab](assets/screenshots/start.png)
+### Start — Link or Local File & Language Selector
+<img src="assets/screenshots/start.png" width="100%" alt="AI YouTube Clipper Start Tab" />
+
+*Paste a YouTube link or drop a local audio/video file, choose **English**, **Hinglish**, or **Hindi**, and keep **Ignore Other Language** enabled by default.*
+
+### Clips & Caption Studio
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="assets/screenshots/clips.png" width="100%" alt="AI YouTube Clipper Clips Tab and Waveform Trimmer" />
+      <br />
+      <sub><b>Clips &amp; Waveform Trimmer</b> — Review suggested clips, drag the slim white edges on the black-and-white waveform to trim, pan the outer sides, toggle <code>Cam</code> and <code>Caption</code>, pick <code>16:9</code> / <code>9:16</code> / <code>1:1</code>, and export.</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="assets/screenshots/caption%20studio.png" width="100%" alt="AI YouTube Clipper Caption Studio" />
+      <br />
+      <sub><b>Caption Studio</b> — Live aspect-ratio preview with safe-area guide, 2-word chunks, drag-to-reorder cues, free-text Start/End timestamps, per-cue <code>+</code> insert, bold <b>B</b> toggle, colors, outline, shadow, and background box.</sub>
+    </td>
+  </tr>
+</table>
+
+### Transcript
+<img src="assets/screenshots/transcription.png" width="100%" alt="AI YouTube Clipper Transcript Tab" />
+
+*Search by keyword or timestamp, click lines to jump audio, toggle timestamps, peaks, and **Ignore Other Language**, switch between Interactive and Plain Text views, copy, or export `.txt` / `.srt`.*
+
+### Storage
+<img src="assets/screenshots/storage.png" width="100%" alt="AI YouTube Clipper Storage Library" />
+
+*View disk usage at a glance, reveal your local library folder, and reload, unload, or delete saved sessions anytime.*
+
+### Settings & Diagnostics
+<img src="assets/screenshots/settings.png" width="100%" alt="AI YouTube Clipper Settings Tab" />
+
+*Switch between **Vibe Mode** and **Dark Mode**, change navigation layout, toggle thumbnails, update the app, verify the engine, copy diagnostics, and monitor activity logs.*
 
 ---
 
@@ -104,4 +138,15 @@
 
 See [`LICENSE`](LICENSE) for full copyright terms.
 
-AI YouTube Clipper uses third-party open-source libraries, tools, models, and fonts — all required legal attributions and license texts are listed in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
+### Third-Party Credits & Models
+AI YouTube Clipper relies on the following open-source tools, models, and fonts (each remains governed by its own license):
+
+- **Gemma 4 (`gemma-4-E4B-it` / `gemma-4-E2B-it`)** — Base models by **Google** (`google/gemma-4-E4B-it`, `google/gemma-4-E2B-it`), GGUF quantizations by **Unsloth** ([`unsloth`](https://huggingface.co/unsloth)) — [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) (downloaded on demand, unmodified).
+- **WeSpeaker ResNet34 ONNX (`wespeaker_en_voxceleb_resnet34_LM.onnx`)** — Pretrained speaker-embedding weights by **WeSpeaker** ([`wenet-e2e/wespeaker`](https://github.com/wenet-e2e/wespeaker)), converted and packaged in ONNX format by **`k2-fsa/sherpa-onnx`** ([`k2-fsa/sherpa-onnx`](https://github.com/k2-fsa/sherpa-onnx)) — weights under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), code/packaging under [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) (downloaded on demand, unmodified; upstream authors do not endorse or sponsor this software).
+- **Whisper & `faster-whisper`** — Speech recognition models by **OpenAI** and CTranslate2 conversions by **Systran** ([`SYSTRAN/faster-whisper`](https://github.com/SYSTRAN/faster-whisper)) — MIT License.
+- **`llama.cpp`** — Official runtime by [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) — MIT License (downloaded on demand).
+- **FFmpeg & FFprobe** — Media builds by [`BtbN/FFmpeg-Builds`](https://github.com/BtbN/FFmpeg-Builds) / [`ffmpeg.org`](https://ffmpeg.org) — LGPL v2.1+.
+- **`yt-dlp`** — [`yt-dlp/yt-dlp`](https://github.com/yt-dlp/yt-dlp) — Unlicense.
+- **Inter Font** — Copyright 2020 The Inter Project Authors ([`rsms/inter`](https://github.com/rsms/inter)) — SIL Open Font License 1.1.
+
+Full dependency attributions and license texts (including the complete SIL Open Font License 1.1 text for Inter) are in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
