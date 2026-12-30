@@ -26,7 +26,7 @@ use core::bin_manager::{
 use core::clip_exporter::{export_clip_video, export_semaphore, extract_clip_frame_preview};
 use core::clip_scorer::{
     convert_segments_to_hinglish, filter_existing_clips_by_language,
-    generate_clip_candidates, split_and_filter_segments_by_language,
+    split_and_filter_segments_by_language,
 };
 use core::downloader::{AppUpdateReport, Downloader, YtdlpProgressUpdate};
 use core::exporter::Exporter;
@@ -275,6 +275,7 @@ pub enum PipelineEventPayload {
     },
     ClipsReady {
         run_id: u64,
+        selection_error: Option<String>,
         clips: Vec<ClipCandidate>,
     },
     Success {
@@ -302,7 +303,7 @@ fn emit_download_update(
     update: YtdlpProgressUpdate,
 ) {
     let _ = app.emit(
-        "yttcliper://download",
+        "clipdive://download",
         DownloadProgressPayload {
             id: id.to_string(),
             kind: kind.to_string(),
@@ -740,7 +741,7 @@ async fn start_transcription(
     thread::spawn(move || {
         if is_setup_in_progress() {
             let _ = app.emit(
-                "yttcliper://pipeline",
+                "clipdive://pipeline",
                 PipelineEventPayload::StageUpdate {
                     run_id,
                     stage: "downloading".to_string(),
@@ -755,7 +756,7 @@ async fn start_transcription(
         }
 
         let _ = app.emit(
-            "yttcliper://pipeline",
+            "clipdive://pipeline",
             PipelineEventPayload::StageUpdate {
                 run_id,
                 stage: "downloading".to_string(),
@@ -780,7 +781,7 @@ async fn start_transcription(
             &token,
             move |pct, msg| {
                 let _ = app_dl.emit(
-                    "yttcliper://pipeline",
+                    "clipdive://pipeline",
                     PipelineEventPayload::StageUpdate {
                         run_id,
                         stage: "downloading".to_string(),
@@ -852,7 +853,7 @@ async fn start_transcription(
         let stream_url = app_state.media_server.stream_url();
 
         let _ = app.emit(
-            "yttcliper://pipeline",
+            "clipdive://pipeline",
             PipelineEventPayload::MediaInfo {
                 run_id,
                 title: media.title.clone(),
@@ -871,7 +872,7 @@ async fn start_transcription(
             &token,
             move |pct, msg| {
                 let _ = app_dsp.emit(
-                    "yttcliper://pipeline",
+                    "clipdive://pipeline",
                     PipelineEventPayload::StageUpdate {
                         run_id,
                         stage: "analyzing_audio".to_string(),
@@ -911,7 +912,7 @@ async fn start_transcription(
             *p = peaks.clone();
         }
         let _ = app.emit(
-            "yttcliper://pipeline",
+            "clipdive://pipeline",
             PipelineEventPayload::AcousticPeaks {
                 run_id,
                 peaks: peaks.clone(),
@@ -925,12 +926,13 @@ async fn start_transcription(
             &media.audio_path,
             &whisper_choice,
             &language_mode,
+            app_state.ignore_other_language.load(Ordering::SeqCst),
             &session_cache_dir,
             &token,
             move |evt| match evt {
                 WorkerStreamEvent::Status { progress, message } => {
                     let _ = app_w.emit(
-                        "yttcliper://pipeline",
+                        "clipdive://pipeline",
                         PipelineEventPayload::WhisperStatus {
                             run_id,
                             progress,
@@ -955,7 +957,7 @@ async fn start_transcription(
                         }
                     }
                     let _ = app_w.emit(
-                        "yttcliper://pipeline",
+                        "clipdive://pipeline",
                         PipelineEventPayload::WhisperInfo {
                             run_id,
                             detected_language,
@@ -981,7 +983,7 @@ async fn start_transcription(
                         }
                     }
                     let _ = app_w.emit(
-                        "yttcliper://pipeline",
+                        "clipdive://pipeline",
                         PipelineEventPayload::WhisperSegment {
                             run_id,
                             progress,
@@ -1025,7 +1027,7 @@ async fn start_transcription(
         let transcript_json_path = session_cache_dir.join(format!("{}_transcript.json", stem));
         let voiceprints_dir = resolve_voiceprints_dir(&library_root);
         let _ = app.emit(
-            "yttcliper://pipeline",
+            "clipdive://pipeline",
             PipelineEventPayload::WhisperStatus {
                 run_id,
                 progress: 96.0,
@@ -1044,7 +1046,7 @@ async fn start_transcription(
             Some(&token),
             move |msg| {
                 let _ = app_sb.emit(
-                    "yttcliper://pipeline",
+                    "clipdive://pipeline",
                     PipelineEventPayload::WhisperStatus {
                         run_id,
                         progress: 98.0,
@@ -1099,6 +1101,7 @@ async fn start_transcription(
             transcript_result.segments.clone()
         };
         // LLM-only transcript clip selection: analyzes transcription only (no audio peaks).
+        let mut selection_error = None;
         let mut generated_clips: Vec<ClipCandidate> = Vec::new();
         let clip_evaluator = ClipEvaluatorRunner::new();
         match clip_evaluator.select_clips(
@@ -1107,13 +1110,14 @@ async fn start_transcription(
             &language_mode,
             app_state.ignore_other_language.load(Ordering::SeqCst),
             false,
+            false,
             7,
             &[],
             &session_cache_dir,
             Some(&token),
             |pct, msg| {
                 let _ = app.emit(
-                    "yttcliper://pipeline",
+                    "clipdive://pipeline",
                     PipelineEventPayload::WhisperStatus {
                         run_id,
                         progress: 98.0 + (pct * 0.02),
@@ -1133,6 +1137,7 @@ async fn start_transcription(
                     ));
                     generated_clips = outcome.clips;
                 } else {
+                    selection_error = outcome.reason.clone();
                     AppLogger::warn(format!(
                         "Stage [Highlight Selector] skipped ({}). No auto clips generated — use AI Relook to retry.",
                         outcome.reason.unwrap_or_else(|| "unavailable".to_string())
@@ -1141,6 +1146,7 @@ async fn start_transcription(
             }
             Err(err) => {
                 if !token.is_cancelled() {
+                    selection_error = Some(err.clone());
                     AppLogger::warn(format!(
                         "Stage [Highlight Selector] failed ({}). No auto clips generated — use AI Relook to retry.",
                         err
@@ -1209,7 +1215,7 @@ async fn start_transcription(
 
                 let thumb_url_now = app_state.media_server.thumbnail_url(&sid_str);
                 let _ = app.emit(
-                    "yttcliper://pipeline",
+                    "clipdive://pipeline",
                     PipelineEventPayload::MediaInfo {
                         run_id,
                         title: media.title.clone(),
@@ -1245,7 +1251,7 @@ async fn start_transcription(
         app_state.is_processing.store(false, Ordering::SeqCst);
 
         let _ = app.emit(
-            "yttcliper://pipeline",
+            "clipdive://pipeline",
             PipelineEventPayload::TranscriptionDone {
                 run_id,
                 detected_language: transcript_result.detected_language,
@@ -1253,14 +1259,15 @@ async fn start_transcription(
             },
         );
         let _ = app.emit(
-            "yttcliper://pipeline",
+            "clipdive://pipeline",
             PipelineEventPayload::ClipsReady {
                 run_id,
+                selection_error,
                 clips: generated_clips,
             },
         );
         let _ = app.emit(
-            "yttcliper://pipeline",
+            "clipdive://pipeline",
             PipelineEventPayload::Success {
                 run_id,
                 message: format!(
@@ -1287,7 +1294,7 @@ fn finish_cancelled(app: &AppHandle, run_id: u64, token: &CancellationToken) {
         state.is_processing.store(false, Ordering::SeqCst);
         if token.try_claim_cancel_emit() {
             let _ = app.emit(
-                "yttcliper://pipeline",
+                "clipdive://pipeline",
                 PipelineEventPayload::Cancelled { run_id },
             );
         }
@@ -1299,7 +1306,7 @@ fn finish_error(app: &AppHandle, run_id: u64, error: String) {
     if state.current_run_id.load(Ordering::SeqCst) == run_id {
         state.is_processing.store(false, Ordering::SeqCst);
         let _ = app.emit(
-            "yttcliper://pipeline",
+            "clipdive://pipeline",
             PipelineEventPayload::Error { run_id, error },
         );
     }
@@ -1322,7 +1329,7 @@ fn stop_transcription(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
     if should_emit {
         let run_id = state.current_run_id.load(Ordering::SeqCst);
         let _ = app.emit(
-            "yttcliper://pipeline",
+            "clipdive://pipeline",
             PipelineEventPayload::Cancelled { run_id },
         );
     }
@@ -1352,8 +1359,6 @@ async fn filter_session_language(
         .map(|c| c.clone())
         .unwrap_or_default();
     let current_clips_snapshot = state.clips.lock().map(|c| c.clone()).unwrap_or_default();
-    let peaks = state.peaks.lock().map(|p| p.clone()).unwrap_or_default();
-    let total_duration = state.total_duration.lock().map(|d| *d).unwrap_or(0.0);
     let stored_lang = state.selected_language.lock().ok().and_then(|g| g.clone());
     let mode = normalize_language_mode(language.as_deref().or(stored_lang.as_deref()));
 
@@ -1381,17 +1386,11 @@ async fn filter_session_language(
             &mode,
             ignore_other_language,
         );
-        let clips = if !ignore_other_language {
-            if !source_clips.is_empty() {
-                source_clips
-            } else {
-                generate_clip_candidates(&base_segments, &peaks, total_duration)
-            }
-        } else if !source_clips.is_empty() {
-            // Strictly filter existing clips instead of refilling back up to the 36-clip heuristic cap
+        // An empty selection is a valid editorial decision, including after deleting clips.
+        let clips = if ignore_other_language {
             filter_existing_clips_by_language(&source_clips, &base_segments, &filtered)
         } else {
-            generate_clip_candidates(&filtered, &peaks, total_duration)
+            source_clips
         };
         (filtered, clips)
     })
@@ -1480,13 +1479,14 @@ async fn rerun_clip_evaluator(
             &lang_mode,
             ignore_other,
             false,
+            true,
             7,
             &[],
             &session_cache_dir,
             Some(&token_worker),
             move |pct, msg| {
                 let _ = app_cb.emit(
-                    "yttcliper://evaluator",
+                    "clipdive://evaluator",
                     EvaluatorProgressPayload {
                         progress: pct,
                         message: msg,
@@ -1566,7 +1566,8 @@ async fn find_more_clips(
     let lang_mode = normalize_language_mode(language.as_deref().or(stored_lang.as_deref()));
     let total_duration = state.total_duration.lock().map(|d| *d).unwrap_or(0.0);
     let existing_clips = state.clips.lock().map(|c| c.clone()).unwrap_or_default();
-    let exclude_ranges: Vec<(f64, f64)> = existing_clips
+    let mut saved_clips = state.base_clips.lock().map_err(|_| "Could not read saved clips")?.clone();
+    let exclude_ranges: Vec<(f64, f64)> = saved_clips
         .iter()
         .map(|c| (c.start_sec, c.end_sec))
         .collect();
@@ -1600,13 +1601,14 @@ async fn find_more_clips(
             &lang_mode,
             ignore_other,
             false,
-            6,
+            false,
+            7,
             &exclude_ranges,
             &session_cache_dir,
             Some(&token_worker),
             move |pct, msg| {
                 let _ = app_cb.emit(
-                    "yttcliper://evaluator",
+                    "clipdive://evaluator",
                     EvaluatorProgressPayload {
                         progress: pct,
                         message: msg,
@@ -1654,10 +1656,12 @@ async fn find_more_clips(
             *c = updated_all.clone();
         }
         if let Ok(mut bc) = state.base_clips.lock() {
-            *bc = updated_all.clone();
+            saved_clips.extend(added.iter().cloned());
+            saved_clips.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+            *bc = saved_clips.clone();
         }
         if let Some(sid) = session_id {
-            if let Err(e) = update_session_clips(&library_root, &sid, &updated_all) {
+            if let Err(e) = update_session_clips(&library_root, &sid, &saved_clips) {
                 AppLogger::warn(format!("Could not persist additional clips to library: {}", e));
             }
         }
@@ -1701,10 +1705,16 @@ fn delete_auto_clips(
     };
 
     if removed_count > 0 {
+        // The visible list may hide clips in another language. Delete only the requested IDs.
+        let saved = {
+            let mut base = state.base_clips.lock().map_err(|_| "Could not update saved clips")?;
+            base.retain(|clip| !remove_set.contains(&clip.id));
+            base.clone()
+        };
         let session_id = state.current_session_id.lock().ok().and_then(|g| g.clone());
         let library_root = get_library_root(&state);
         if let Some(sid) = session_id {
-            if let Err(e) = update_session_clips(&library_root, &sid, &remaining) {
+            if let Err(e) = update_session_clips(&library_root, &sid, &saved) {
                 AppLogger::warn(format!("Could not persist clip deletion to library: {}", e));
             }
         }
@@ -1816,7 +1826,7 @@ async fn reprocess_clips_audio(
     thread::spawn(move || {
         if is_setup_in_progress() {
             let _ = app.emit(
-                "yttcliper://pipeline",
+                "clipdive://pipeline",
                 PipelineEventPayload::StageUpdate {
                     run_id,
                     stage: "analyzing_audio".to_string(),
@@ -1846,7 +1856,7 @@ async fn reprocess_clips_audio(
             let app_dsp = app.clone();
             match audio_dsp.detect_excitement_peaks(&audio_path, &token, move |pct, msg| {
                 let _ = app_dsp.emit(
-                    "yttcliper://pipeline",
+                    "clipdive://pipeline",
                     PipelineEventPayload::StageUpdate {
                         run_id,
                         stage: "analyzing_audio".to_string(),
@@ -1881,7 +1891,7 @@ async fn reprocess_clips_audio(
             *p = peaks.clone();
         }
         let _ = app.emit(
-            "yttcliper://pipeline",
+            "clipdive://pipeline",
             PipelineEventPayload::AcousticPeaks {
                 run_id,
                 peaks: peaks.clone(),
@@ -1894,12 +1904,13 @@ async fn reprocess_clips_audio(
             &audio_path,
             &whisper_choice,
             &language_mode,
+            app_state.ignore_other_language.load(Ordering::SeqCst),
             &session_cache_dir,
             &token,
             move |evt| match evt {
                 WorkerStreamEvent::Status { progress, message } => {
                     let _ = app_w.emit(
-                        "yttcliper://pipeline",
+                        "clipdive://pipeline",
                         PipelineEventPayload::WhisperStatus {
                             run_id,
                             progress,
@@ -1924,7 +1935,7 @@ async fn reprocess_clips_audio(
                         }
                     }
                     let _ = app_w.emit(
-                        "yttcliper://pipeline",
+                        "clipdive://pipeline",
                         PipelineEventPayload::WhisperInfo {
                             run_id,
                             detected_language,
@@ -1950,7 +1961,7 @@ async fn reprocess_clips_audio(
                         }
                     }
                     let _ = app_w.emit(
-                        "yttcliper://pipeline",
+                        "clipdive://pipeline",
                         PipelineEventPayload::WhisperSegment {
                             run_id,
                             progress,
@@ -2003,7 +2014,7 @@ async fn reprocess_clips_audio(
             Some(&token),
             move |msg| {
                 let _ = app_sb.emit(
-                    "yttcliper://pipeline",
+                    "clipdive://pipeline",
                     PipelineEventPayload::WhisperStatus {
                         run_id,
                         progress: 98.0,
@@ -2055,6 +2066,7 @@ async fn reprocess_clips_audio(
             transcript_result.segments.clone()
         };
         // LLM-only transcript clip selection: analyzes transcription only (no audio peaks).
+        let mut selection_error = None;
         let mut generated_clips: Vec<ClipCandidate> = Vec::new();
         let clip_evaluator = ClipEvaluatorRunner::new();
         match clip_evaluator.select_clips(
@@ -2063,13 +2075,14 @@ async fn reprocess_clips_audio(
             &language_mode,
             app_state.ignore_other_language.load(Ordering::SeqCst),
             false,
+            false,
             7,
             &[],
             &session_cache_dir,
             Some(&token),
             |pct, msg| {
                 let _ = app.emit(
-                    "yttcliper://pipeline",
+                    "clipdive://pipeline",
                     PipelineEventPayload::WhisperStatus {
                         run_id,
                         progress: 98.0 + (pct * 0.02),
@@ -2089,6 +2102,7 @@ async fn reprocess_clips_audio(
                     ));
                     generated_clips = outcome.clips;
                 } else {
+                    selection_error = outcome.reason.clone();
                     AppLogger::warn(format!(
                         "Stage [Highlight Selector] skipped ({}). No auto clips generated — use AI Relook to retry.",
                         outcome.reason.unwrap_or_else(|| "unavailable".to_string())
@@ -2097,6 +2111,7 @@ async fn reprocess_clips_audio(
             }
             Err(err) => {
                 if !token.is_cancelled() {
+                    selection_error = Some(err.clone());
                     AppLogger::warn(format!(
                         "Stage [Highlight Selector] failed ({}). No auto clips generated — use AI Relook to retry.",
                         err
@@ -2177,7 +2192,7 @@ async fn reprocess_clips_audio(
         app_state.is_processing.store(false, Ordering::SeqCst);
 
         let _ = app.emit(
-            "yttcliper://pipeline",
+            "clipdive://pipeline",
             PipelineEventPayload::TranscriptionDone {
                 run_id,
                 detected_language: transcript_result.detected_language,
@@ -2185,14 +2200,15 @@ async fn reprocess_clips_audio(
             },
         );
         let _ = app.emit(
-            "yttcliper://pipeline",
+            "clipdive://pipeline",
             PipelineEventPayload::ClipsReady {
                 run_id,
+                selection_error,
                 clips: generated_clips,
             },
         );
         let _ = app.emit(
-            "yttcliper://pipeline",
+            "clipdive://pipeline",
             PipelineEventPayload::Success {
                 run_id,
                 message: format!(
@@ -2409,7 +2425,7 @@ fn spawn_background_thumbnail_fetch(
         if out_jpg.exists() {
             let st = app.state::<AppState>();
             let _ = app.emit(
-                "yttcliper://thumbnail",
+                "clipdive://thumbnail",
                 ThumbnailReadyPayload {
                     session_id: clean_id.to_string(),
                     thumbnail_url: st.media_server.thumbnail_url(clean_id),
@@ -2428,7 +2444,7 @@ fn spawn_background_thumbnail_fetch(
             let st = app.state::<AppState>();
             let thumb_url = st.media_server.thumbnail_url(clean_id);
             let _ = app.emit(
-                "yttcliper://thumbnail",
+                "clipdive://thumbnail",
                 ThumbnailReadyPayload {
                     session_id: clean_id.to_string(),
                     thumbnail_url: thumb_url,
@@ -2842,7 +2858,7 @@ async fn export_clip(
         None
     };
 
-    let safe_name = sanitize_filename(&title, "ai_youtube_cliper");
+    let safe_name = sanitize_filename(&title, "clipdive");
     let default_name = format!("{}_{}.mp4", safe_name, aspect_suffix(aspect_ratio));
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -3085,7 +3101,7 @@ pub struct AppSettings {
 }
 
 fn default_theme() -> String {
-    "vibe".to_string()
+    "lime".to_string()
 }
 
 fn default_nav_layout() -> String {
@@ -3114,10 +3130,10 @@ fn resolve_settings_path(library_root: &PathBuf) -> PathBuf {
 }
 
 fn normalize_theme(raw: &str) -> String {
-    if raw.trim().eq_ignore_ascii_case("dark") {
-        "dark".to_string()
-    } else {
-        "vibe".to_string()
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dark" => "dark".to_string(),
+        "lime" => "lime".to_string(),
+        _ => "lime".to_string(),
     }
 }
 
@@ -3177,7 +3193,7 @@ pub fn run() {
     install_panic_hook();
     AppLogger::info_keyed(
         "app_init",
-        "AI YouTube Cliper initialized (Auto-Clip + Portable Library Studio).",
+        "ClipDive initialized (Auto-Clip + Portable Library Studio).",
     );
 
     tauri::Builder::default()
@@ -3186,6 +3202,12 @@ pub fn run() {
         .setup(|app| {
             AppLogger::global().set_app_handle(app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
+                #[cfg(windows)]
+                if let Some(icon) = app.default_window_icon() {
+                    if let Err(error) = window.set_icon(icon.clone()) {
+                        AppLogger::warn(format!("Unable to set the ClipDive window icon: {error}"));
+                    }
+                }
                 let _ = window.maximize();
             }
             let app_data = app.path().app_data_dir().ok();
@@ -3253,7 +3275,7 @@ pub fn run() {
             update_app,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building AI YouTube Cliper Tauri application")
+        .expect("error while building ClipDive Tauri application")
         .run(|app_handle, event| {
             if let RunEvent::Exit = event {
                 let state = app_handle.state::<AppState>();
@@ -3273,7 +3295,7 @@ mod lib_tests {
     #[test]
     fn test_portable_write_probe_and_fallback() {
         let tmp = std::env::temp_dir().join(format!(
-            "aiclip_portable_test_{}",
+            "clipdive_portable_test_{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -3283,7 +3305,7 @@ mod lib_tests {
         assert!(try_writable_library_dir(&writable));
         assert!(writable.exists());
 
-        let pf_dir = std::path::PathBuf::from(r"C:\Program Files\AI YouTube Cliper");
+        let pf_dir = std::path::PathBuf::from(r"C:\Program Files\ClipDive");
         let resolved_lib = resolve_library_dir_with(Some(&pf_dir), Some(&tmp));
         assert_eq!(resolved_lib, tmp.join("library"));
 

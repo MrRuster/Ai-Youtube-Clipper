@@ -22,7 +22,7 @@ const BTBN_FFMPEG_RELEASES_API: &str =
     "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest";
 const YTDLP_DIRECT_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-const SETUP_USER_AGENT: &str = "AIYouTubeCliper/0.5.0";
+const SETUP_USER_AGENT: &str = "ClipDive/0.7.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ToolsSetupProgressPayload {
@@ -474,8 +474,8 @@ pub fn python_command() -> Command {
     let bin = resolve_python().unwrap_or_else(|| PathBuf::from(python_exe_name()));
     let mut cmd = Command::new(bin);
     apply_bin_env(&mut cmd);
-    cmd.env("YTTCLIPER_DATA_DIR", resolve_data_dir());
-    cmd.env("YTTCLIPER_MODELS_DIR", resolve_models_dir());
+    cmd.env("CLIPDIVE_DATA_DIR", resolve_data_dir());
+    cmd.env("CLIPDIVE_MODELS_DIR", resolve_models_dir());
     cmd
 }
 
@@ -568,8 +568,13 @@ pub fn start_background_tool_setup(app: AppHandle) {
         let missing_ffprobe = resolve_ffprobe().is_none();
         let missing_ytdlp = resolve_ytdlp().is_none();
         let need_python_env = !has_usable_python_env();
+        let speaker_runtime = resolve_data_dir().join("speaker_gpu");
+        let need_speaker_gpu = (!speaker_runtime.join("onnxruntime").is_dir()
+            || !speaker_runtime.join("nvidia/cudnn/bin/cudnn64_9.dll").is_file())
+            && crate::core::whisper_worker::probe_gpu_status().vendor
+                == crate::core::whisper_worker::GpuVendor::Nvidia;
 
-        if !missing_ffmpeg && !missing_ffprobe && !missing_ytdlp && !need_python_env {
+        if !missing_ffmpeg && !missing_ffprobe && !missing_ytdlp && !need_python_env && !need_speaker_gpu {
             mark_finished(None, false);
             return;
         }
@@ -638,6 +643,24 @@ pub fn start_background_tool_setup(app: AppHandle) {
             }
         }
 
+        if need_speaker_gpu {
+            // Isolate the GPU wheel from faster-whisper's CPU ONNX dependency.
+            let mut install = python_command();
+            install.args(["-m", "pip", "install", "--disable-pip-version-check",
+                "--no-deps", "--only-binary=:all:", "--target"])
+                .arg(&speaker_runtime)
+                .args(["onnxruntime-gpu==1.32.0", "nvidia-cudnn-cu13==9.29.0.40"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            apply_low_priority_no_window(&mut install);
+            let result = install.spawn().and_then(|mut child| {
+                let _ = crate::core::job_object::assign_child_to_app_job(&child);
+                child.wait()
+            });
+            if !result.is_ok_and(|status| status.success()) {
+                AppLogger::warn("GPU speaker runtime unavailable. Speaker detection may be skipped.".to_string());
+            }
+        }
         mark_finished(Some(&app), true);
         AppLogger::info("Background tool & environment setup finished.");
     });
@@ -661,7 +684,7 @@ fn install_python_venv(app: &AppHandle) -> Result<(), String> {
 
     if !venv_py.is_file() {
         let base_py = resolve_system_python().ok_or_else(|| {
-            "No Python 3.11+ interpreter found on system. Please install Python 3.11+ so AI YouTube Cliper can create its local .venv automatically.".to_string()
+            "No Python 3.11+ interpreter found on system. Please install Python 3.11+ so ClipDive can create its local .venv automatically.".to_string()
         })?;
 
         AppLogger::info(format!(
@@ -754,6 +777,7 @@ fn install_python_venv(app: &AppHandle) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Failed to launch pip install in .venv: {}", e))?;
 
+    let _ = crate::core::job_object::assign_child_to_app_job(&child);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -1390,7 +1414,7 @@ mod tests {
     fn test_program_files_bin_dir_and_venv_helpers() {
         let tmp = std::env::temp_dir().join(format!("ytt_pf_bin_test_{}", std::process::id()));
         let app_data = tmp.join("AppData");
-        let pf_dir = PathBuf::from(r"C:\Program Files\AI YouTube Cliper");
+        let pf_dir = PathBuf::from(r"C:\Program Files\ClipDive");
 
         let resolved = resolve_bin_dir_with(Some(&pf_dir), Some(&app_data));
         assert_eq!(resolved, app_data.join("bin"));

@@ -523,7 +523,7 @@ export function WaveformTrimmer({
             ? "Drag to pan timeline · Click to reset playhead to trim start"
             : undefined
         }
-        className={`relative h-[88px] w-full rounded-lg border border-white/25 bg-[#000000] ${trackCursorClass} touch-none`}
+        className={`relative h-24 w-full rounded-lg border border-white/25 bg-[#000000] ${trackCursorClass} touch-none`}
       >
         {/* Clipped inner layer for bars, masks, and selection frame */}
         <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[7px]">
@@ -585,7 +585,7 @@ export function WaveformTrimmer({
           <div
             aria-hidden
             style={{ left: `${playheadPct}%` }}
-            className="pointer-events-none absolute inset-y-0 z-20 w-[2px] -translate-x-1/2 bg-white shadow-[0_0_0_1px_rgba(0,0,0,0.85)]"
+            className="studio-playhead pointer-events-none absolute inset-y-0 z-20 w-[2px] -translate-x-1/2 bg-white shadow-[0_0_0_1px_rgba(0,0,0,0.85)]"
           >
             <div className="absolute -top-[5px] left-1/2 h-0 w-0 -translate-x-1/2 border-x-[5px] border-t-[6px] border-x-transparent border-t-white" />
           </div>

@@ -1,10 +1,10 @@
 import { useEffect, useRef } from "react";
 import { motion } from "framer-motion";
 import {
-  Calendar,
   Clock,
   FileAudio,
   FileText,
+  Film,
   FolderOpen,
   HardDrive,
   LogOut,
@@ -85,7 +85,7 @@ export function StorageView({
             onClick={onRevealFolder}
             className="mt-6 inline-flex h-11 items-center gap-2 rounded-full border border-white/[0.12] bg-white/[0.06] px-5 text-sm font-medium text-[#F5F5FA] transition-colors hover:border-white/25 hover:bg-white/[0.12]"
           >
-            <FolderOpen className="h-4 w-4 text-pink-300" />
+            <FolderOpen className="h-4 w-4 studio-accent-text" />
             <span>Reveal Folder</span>
           </button>
         </div>
@@ -105,12 +105,12 @@ export function StorageView({
       <div className="space-y-5 rounded-3xl glass-panel p-6 shadow-glass">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-cyan-400/25 bg-cyan-400/10">
-              <HardDrive className="h-5 w-5 text-cyan-300" />
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.1] bg-white/[0.05]">
+              <HardDrive className="h-5 w-5 studio-accent-text" />
             </div>
             <div>
               <h2 className="text-xl font-semibold text-[#F5F5FA]">
-                Persistent Media Library
+                Storage
               </h2>
               <p className="text-xs text-[#A1A1B5]">
                 Cached audio, transcripts, thumbnails, and clip sessions stored locally for instant reload
@@ -123,7 +123,7 @@ export function StorageView({
             onClick={onRevealFolder}
             className="inline-flex h-11 items-center gap-2 rounded-full border border-white/[0.12] bg-white/[0.06] px-5 text-sm font-medium text-[#F5F5FA] transition-colors hover:border-white/25 hover:bg-white/[0.12]"
           >
-            <FolderOpen className="h-4 w-4 text-pink-300" />
+            <FolderOpen className="h-4 w-4 studio-accent-text" />
             <span>Reveal Folder</span>
           </button>
         </div>
@@ -136,15 +136,15 @@ export function StorageView({
               {formatBytes(totalBytes)}
             </div>
           </div>
-          <div className="rounded-2xl border border-indigo-400/20 bg-indigo-500/10 px-4 py-3.5">
-            <div className="text-xs font-medium text-indigo-200/80">Audio Size</div>
-            <div className="mt-1 text-xl font-semibold tabular-nums text-indigo-100">
+          <div className="rounded-2xl border border-white/[0.08] bg-black/30 px-4 py-3.5">
+            <div className="text-xs font-medium text-white">Audio Size</div>
+            <div className="mt-1 text-xl font-semibold tabular-nums text-white">
               {formatBytes(totalAudio)}
             </div>
           </div>
-          <div className="rounded-2xl border border-cyan-400/20 bg-cyan-400/10 px-4 py-3.5">
-            <div className="text-xs font-medium text-cyan-200/80">Transcripts Size</div>
-            <div className="mt-1 text-xl font-semibold tabular-nums text-cyan-100">
+          <div className="rounded-2xl border border-white/[0.08] bg-black/30 px-4 py-3.5">
+            <div className="text-xs font-medium text-white">Transcripts Size</div>
+            <div className="mt-1 text-xl font-semibold tabular-nums text-white">
               {formatBytes(totalTranscripts)}
             </div>
           </div>
@@ -168,7 +168,7 @@ export function StorageView({
               <div
                 key={entry.id}
                 className={`flex flex-wrap items-center justify-between gap-5 rounded-3xl glass-panel p-6 shadow-glass transition-colors ${
-                  isLoaded ? "border-emerald-400/40 bg-emerald-950/10" : "hover:border-white/20"
+                  isLoaded ? "studio-card-selected" : "hover:border-white/20"
                 }`}
               >
                 <div className="flex min-w-0 flex-1 items-center gap-5">
@@ -193,46 +193,42 @@ export function StorageView({
                         {entry.title}
                       </h3>
                       {isLoaded && (
-                        <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-3 py-0.5 text-xs font-semibold text-emerald-200">
-                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                        <span className="inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-3 py-0.5 text-xs font-semibold">
+                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--studio-accent-ink)]" />
                           <span>Loaded</span>
                         </span>
                       )}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2 text-xs font-medium tabular-nums text-[#A1A1B5]">
-                      <span className="rounded-full border border-white/[0.1] bg-white/[0.05] px-3 py-1 uppercase text-cyan-200">
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-medium tabular-nums text-zinc-300">
+                      <span className="rounded-full border border-white/[0.1] bg-white/[0.05] px-3 py-1 uppercase studio-accent-text">
                         {entry.source_kind}
                       </span>
 
                       <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-black/30 px-3 py-1">
-                        <FileAudio className="h-3.5 w-3.5 text-indigo-300" />
+                        <FileAudio className="h-3.5 w-3.5 studio-accent-text" />
                         <span>
                           {entry.has_audio ? formatBytes(entry.audio_size_bytes) : "Audio deleted"}
                         </span>
                       </span>
 
                       <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-black/30 px-3 py-1">
-                        <FileText className="h-3.5 w-3.5 text-cyan-300" />
+                        <FileText className="h-3.5 w-3.5 studio-accent-text" />
                         <span>
-                          {entry.segments_count} segs • {entry.clips_count} clips
+                          {entry.segments_count} {entry.segments_count === 1 ? "line" : "lines"} • {entry.clips_count} {entry.clips_count === 1 ? "clip" : "clips"}
                         </span>
                       </span>
 
                       {entry.total_duration > 0 && (
-                        <span className="rounded-full border border-white/[0.08] bg-black/30 px-3 py-1">
-                          Media {formatSeconds(entry.total_duration)}
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-black/30 px-3 py-1">
+                          <Film className="h-3.5 w-3.5 studio-accent-text" />
+                          <span>Media {formatSeconds(entry.total_duration)}</span>
                         </span>
                       )}
 
-                      <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-black/30 px-3 py-1 text-emerald-200">
-                        <Clock className="h-3.5 w-3.5" />
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-black/30 px-3 py-1 text-white">
+                        <Clock className="h-3.5 w-3.5 shrink-0 studio-accent-text" />
                         <span>Processed in {formatHumanDuration(entry.timing.total_secs)}</span>
-                      </span>
-
-                      <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-black/30 px-3 py-1 text-zinc-400">
-                        <Calendar className="h-3.5 w-3.5" />
-                        <span>{entry.created_at}</span>
                       </span>
                     </div>
                   </div>
@@ -255,7 +251,7 @@ export function StorageView({
                       type="button"
                       disabled={isProcessing}
                       onClick={() => onLoadSession(entry.id)}
-                      className="inline-flex h-11 items-center gap-2 rounded-full studio-accent-pill px-5 text-sm font-semibold text-white shadow-[0_0_24px_-6px_rgba(236,72,153,0.65)] transition-transform hover:scale-[1.02] disabled:opacity-45"
+                      className="inline-flex h-11 items-center gap-2 rounded-full studio-accent-pill px-5 text-sm font-semibold transition-transform hover:scale-[1.02] disabled:opacity-45"
                     >
                       <Play className="h-4 w-4 fill-current" />
                       <span>Load Session</span>

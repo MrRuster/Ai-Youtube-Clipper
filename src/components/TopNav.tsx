@@ -10,6 +10,7 @@ import {
   Scissors,
   Settings,
   Sparkles,
+  Subtitles,
   Square,
   X,
 } from "lucide-react";
@@ -34,6 +35,7 @@ export const NAV_TABS: { id: NavView; label: string; icon: typeof Sparkles }[] =
   { id: "input", label: "Start", icon: Sparkles },
   { id: "clips", label: "Clips", icon: Clapperboard },
   { id: "custom", label: "Custom Clips", icon: Scissors },
+  { id: "studio", label: "Studio", icon: Subtitles },
   { id: "transcript", label: "Transcript", icon: FileText },
   { id: "storage", label: "Storage", icon: HardDrive },
   { id: "logs", label: "Settings", icon: Settings },
@@ -70,6 +72,9 @@ export function TopNav({
   errorCount,
 }: TopNavProps) {
   const [isMaximized, setIsMaximized] = useState(false);
+  useEffect(() => {
+    document.documentElement.dataset.maximized = String(isMaximized);
+  }, [isMaximized]);
 
   useEffect(() => {
     if (!isTauriEnv()) return;
@@ -114,21 +119,25 @@ export function TopNav({
       data-tauri-drag-region
       className="relative z-40 grid h-16 shrink-0 select-none grid-cols-[auto_1fr_auto] items-center px-5"
     >
-      {/* Left Column: Unified App Logo + Brand */}
+      {/* Left Column: Unified App Logo + Brand (hidden on Start tab where it sits centered) */}
       <div data-tauri-drag-region className="flex min-w-0 items-center gap-2.5 justify-self-start">
-        <img
-          data-tauri-drag-region
-          src="/logo.png"
-          alt="AI YouTube Cliper"
-          draggable={false}
-          className="h-8 w-8 shrink-0 rounded-lg shadow-[0_0_16px_-4px_rgba(255,30,60,0.65)]"
-        />
-        <span
-          data-tauri-drag-region
-          className="truncate text-[15px] font-bold tracking-tight text-[#F5F5FA]"
-        >
-          AI YouTube Cliper
-        </span>
+        {activeView !== "input" && (
+          <>
+            <img
+              data-tauri-drag-region
+              src="/logo.png"
+              alt="ClipDive"
+              draggable={false}
+              className="h-8 w-8 shrink-0 rounded-lg shadow-[0_0_16px_-4px_rgba(0,184,105,0.65)]"
+            />
+            <span
+              data-tauri-drag-region
+              className="truncate text-[15px] font-bold tracking-tight text-[#F5F5FA]"
+            >
+              ClipDive
+            </span>
+          </>
+        )}
       </div>
 
       {/* Center Column: Scaled-Up Floating Glassmorphic Pill Switcher (or clean drag zone in Left mode) */}
@@ -149,10 +158,11 @@ export function TopNav({
             return (
               <button
                 key={tab.id}
+                aria-current={active ? "page" : undefined}
                 type="button"
                 onClick={() => onSelectView(tab.id)}
                 title={tab.label}
-                className={`relative flex items-center gap-2 rounded-full px-5 py-2.5 text-[15px] font-medium whitespace-nowrap transition-colors ${
+                className={`relative flex items-center gap-1.5 rounded-full px-3 py-2.5 text-sm xl:gap-2 xl:px-5 xl:text-[15px] font-medium whitespace-nowrap transition-colors ${
                   active ? "text-[#F5F5FA]" : "text-zinc-300 hover:text-[#F5F5FA]"
                 }`}
               >
@@ -168,7 +178,7 @@ export function TopNav({
                     active ? "text-cyan-300" : "text-zinc-300"
                   }`}
                 />
-                <span className="relative z-10 hidden md:inline">{tab.label}</span>
+                <span className="relative z-10 hidden min-[1100px]:inline">{tab.label}</span>
                 {badge && (
                   <span
                     className={`relative z-10 rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
@@ -257,6 +267,7 @@ export function LeftCornerNav({
           return (
             <button
               key={tab.id}
+              aria-current={active ? "page" : undefined}
               type="button"
               onClick={() => onSelectView(tab.id)}
               title={tab.label}

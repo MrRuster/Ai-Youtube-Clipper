@@ -1496,7 +1496,7 @@ pub fn extract_clip_frame_preview(
         .unwrap_or(0);
     let seq = TEMP_CLIP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp_jpg = std::env::temp_dir().join(format!(
-        "aiclip_frame_{}_{}_{}.jpg",
+        "clipdive_frame_{}_{}_{}.jpg",
         std::process::id(),
         nonce,
         seq
@@ -2038,7 +2038,7 @@ pub fn export_clip_video(
         .unwrap_or(0);
     let seq = TEMP_CLIP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp_dir = std::env::temp_dir().join(format!(
-        "aiclip_clip_{}_{}_{}",
+        "clipdive_clip_{}_{}_{}",
         std::process::id(),
         nonce,
         seq

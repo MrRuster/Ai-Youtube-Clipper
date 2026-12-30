@@ -82,6 +82,7 @@ interface ClipCardProps {
   selectable?: boolean;
   selected?: boolean;
   cardClassName?: string;
+  clipStatusLabel?: string;
   headerAction?: ReactNode;
   onToggleSelect?: (clipId: string) => void;
   onDeleteClip?: (clipId: string) => void;
@@ -123,6 +124,7 @@ export function ClipCard({
   selectable = false,
   selected = false,
   cardClassName = "hover:border-white/20",
+  clipStatusLabel,
   headerAction,
   onToggleSelect,
   onDeleteClip,
@@ -152,15 +154,15 @@ export function ClipCard({
 
   return (
     <div
-      className={`mx-auto flex min-h-[580px] w-full max-w-[820px] flex-col justify-between gap-6 rounded-3xl glass-panel p-8 shadow-glass transition-colors ${
-        selected ? "border-white/40 bg-white/[0.05]" : cardClassName
+      className={`mx-auto flex min-h-[820px] w-full flex-col justify-between gap-9 rounded-3xl glass-panel p-7 lg:p-11 xl:p-12 shadow-glass transition-colors ${
+        selected ? "studio-card-selected" : cardClassName
       }`}
     >
-      <div className="space-y-5">
+      <div className="space-y-7">
         {/* Minimal Top Header: Checkbox + #Index on left, Review + Delete on right */}
         <div>
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
+          <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-3">
+            <div className="flex items-center gap-2.5 justify-self-start">
               {selectable && onToggleSelect && (
                 <button
                   type="button"
@@ -169,7 +171,7 @@ export function ClipCard({
                   title={selected ? "Deselect clip" : "Select clip for bulk action"}
                   className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border transition-colors ${
                     selected
-                      ? "border-white bg-white text-[#0A0A0F]"
+                      ? "studio-checkbox-on"
                       : "border-white/30 bg-white/[0.04] text-transparent hover:border-white/60"
                   }`}
                 >
@@ -181,7 +183,15 @@ export function ClipCard({
               </span>
             </div>
 
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="justify-self-center">
+              {clipStatusLabel && (
+                <span className="whitespace-nowrap text-[18px] font-semibold tracking-tight text-[#F5F5FA] tabular-nums">
+                  {clipStatusLabel}
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2 justify-self-end">
               {headerAction}
               {onDeleteClip && (
                 <button
@@ -199,49 +209,34 @@ export function ClipCard({
           </div>
 
           {showThumbnail && (thumbnailUrl || thumbnailLoading) ? (
-            <div className="mt-3 flex items-center gap-4">
+            <div className="mt-4 flex items-center gap-5">
               {thumbnailUrl ? (
                 <img
                   src={thumbnailUrl}
                   alt={clip.title}
                   loading="lazy"
-                  className="h-14 w-24 shrink-0 rounded-xl border border-white/10 object-cover shadow-sm"
+                  className="h-20 w-36 shrink-0 rounded-xl border border-white/10 object-cover shadow-sm"
                 />
               ) : (
                 <div
                   aria-hidden
-                  className="h-14 w-24 shrink-0 animate-pulse rounded-xl border border-white/10 bg-white/[0.06]"
+                  className="h-20 w-36 shrink-0 animate-pulse rounded-xl border border-white/10 bg-white/[0.06]"
                 />
               )}
-              <h3 className="min-w-0 flex-1 line-clamp-2 text-2xl font-semibold leading-snug text-[#F5F5FA]">
+              <h3 className="min-w-0 flex-1 line-clamp-2 text-[28px] font-semibold leading-snug text-[#F5F5FA]">
                 {clip.title}
               </h3>
             </div>
           ) : (
-            <h3 className="mt-3 line-clamp-2 text-2xl font-semibold leading-snug text-[#F5F5FA]">
+            <h3 className="mt-4 line-clamp-2 text-[28px] font-semibold leading-snug text-[#F5F5FA]">
               {clip.title}
             </h3>
           )}
-
-          {(clip.ai_score !== undefined && clip.ai_score !== null) || clip.ai_reason ? (
-            <div className="mt-2.5 flex flex-wrap items-center gap-2">
-              {clip.ai_score !== undefined && clip.ai_score !== null && (
-                <span className="rounded-full border border-cyan-400/35 bg-cyan-400/12 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-cyan-200">
-                  Score {clip.ai_score}/10
-                </span>
-              )}
-              {clip.ai_reason && (
-                <span className="truncate text-xs text-zinc-400" title={clip.ai_reason}>
-                  {clip.ai_reason}
-                </span>
-              )}
-            </div>
-          ) : null}
         </div>
 
         {/* Audio Transport Block */}
         {hasAudioLoaded && (
-          <div className="space-y-3.5 rounded-2xl border border-white/[0.08] bg-black/35 px-5 py-4">
+          <div className="space-y-4 rounded-2xl border border-white/[0.08] bg-black/35 px-7 py-7">
             <div className="flex items-center justify-center gap-3">
               <button
                 type="button"
@@ -307,7 +302,7 @@ export function ClipCard({
                     onChange={(e) => onScrubAudio(clip.id, parseFloat(e.target.value))}
                     aria-label="Clip audio scrub bar"
                     style={{
-                      background: `linear-gradient(to right, #ffffff ${pct}%, rgba(255,255,255,0.2) ${pct}%)`,
+                      background: `linear-gradient(to right, var(--studio-accent) ${pct}%, rgba(255,255,255,0.2) ${pct}%)`,
                     }}
                     className="mono-slider-lg h-2.5 w-full rounded-full"
                   />
@@ -318,7 +313,7 @@ export function ClipCard({
         )}
 
         {/* Monochrome Audio Waveform Trim Bar */}
-        <div className="space-y-3 rounded-2xl border border-white/15 bg-black p-5">
+        <div className="space-y-4 rounded-2xl border border-white/15 bg-black p-8">
           <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
             <span className="inline-flex items-center gap-2 text-sm font-medium text-white">
               <Scissors className="h-4 w-4 text-white" />
@@ -387,7 +382,7 @@ export function ClipCard({
               }}
               className={`rounded-full px-3 py-1.5 font-mono text-xs font-medium transition-colors ${
                 baseAspect === opt.value
-                  ? "bg-white/[0.15] text-[#F5F5FA]"
+                  ? "studio-selected font-semibold"
                   : "text-zinc-300 hover:text-[#F5F5FA]"
               }`}
             >
@@ -424,22 +419,24 @@ export function ClipCard({
             }
             className={`inline-flex h-9 items-center gap-2 rounded-full border px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-white/[0.1] disabled:hover:text-zinc-300 ${
               includeCam
-                ? "border-white/25 bg-white/[0.1] text-white"
+                ? "studio-selected font-semibold"
                 : "border-white/[0.1] bg-black/35 text-zinc-300 hover:border-white/25 hover:text-[#F5F5FA]"
             }`}
           >
             <Video
-              className={`h-3.5 w-3.5 ${includeCam ? "text-white" : "text-zinc-400"}`}
+              className={`h-3.5 w-3.5 ${includeCam ? "" : "text-zinc-400"}`}
             />
             <span>Cam</span>
             <span
               className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
-                includeCam ? "bg-white" : "bg-white/20"
+                includeCam ? "studio-switch-track-on-solid" : "bg-white/20"
               }`}
             >
               <span
-                className={`inline-block h-3 w-3 transform rounded-full bg-[#07070B] transition-transform ${
-                  includeCam ? "translate-x-3.5" : "translate-x-0.5"
+                className={`inline-block h-3 w-3 transform rounded-full transition-transform ${
+                  includeCam
+                    ? "translate-x-3.5 studio-switch-knob-on-solid"
+                    : "translate-x-0.5 bg-[#07070B]"
                 }`}
               />
             </span>
@@ -457,22 +454,24 @@ export function ClipCard({
             }
             className={`inline-flex h-9 items-center gap-2 rounded-full border px-3 text-xs font-medium transition-colors ${
               burnCaptions
-                ? "border-white/25 bg-white/[0.1] text-white"
+                ? "studio-selected font-semibold"
                 : "border-white/[0.1] bg-black/35 text-zinc-300 hover:border-white/25 hover:text-[#F5F5FA]"
             }`}
           >
             <Subtitles
-              className={`h-3.5 w-3.5 ${burnCaptions ? "text-white" : "text-zinc-400"}`}
+              className={`h-3.5 w-3.5 ${burnCaptions ? "" : "text-zinc-400"}`}
             />
             <span>Caption</span>
             <span
               className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
-                burnCaptions ? "bg-white" : "bg-white/20"
+                burnCaptions ? "studio-switch-track-on-solid" : "bg-white/20"
               }`}
             >
               <span
-                className={`inline-block h-3 w-3 transform rounded-full bg-[#07070B] transition-transform ${
-                  burnCaptions ? "translate-x-3.5" : "translate-x-0.5"
+                className={`inline-block h-3 w-3 transform rounded-full transition-transform ${
+                  burnCaptions
+                    ? "translate-x-3.5 studio-switch-knob-on-solid"
+                    : "translate-x-0.5 bg-[#07070B]"
                 }`}
               />
             </span>
@@ -504,7 +503,7 @@ export function ClipCard({
                 burnCaptions
               )
             }
-            className="inline-flex h-9 items-center gap-2 rounded-full studio-accent-pill px-5 text-xs font-semibold text-white shadow-[0_0_20px_-6px_rgba(236,72,153,0.7)] transition-transform hover:scale-[1.02] disabled:opacity-45 disabled:pointer-events-none"
+            className="inline-flex h-9 items-center gap-2 rounded-full studio-accent-pill px-5 text-xs font-semibold transition-transform hover:scale-[1.02] disabled:opacity-45 disabled:pointer-events-none"
           >
             {isExportingThis ? (
               <>

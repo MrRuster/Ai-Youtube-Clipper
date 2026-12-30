@@ -3,14 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AI YouTube Cliper</title>
+    <title>ClipDive</title>
     <script>
       (function () {
         try {
-          var t = localStorage.getItem("ai_youtube_cliper_theme_v1");
-          document.documentElement.dataset.theme = t === "dark" ? "dark" : "vibe";
+          var t = localStorage.getItem("clipdive_theme_v1") || localStorage.getItem("ai_youtube_cliper_theme_v1");
+          document.documentElement.dataset.theme = t === "dark" ? "dark" : "lime";
         } catch (e) {
-          document.documentElement.dataset.theme = "vibe";
+          document.documentElement.dataset.theme = "lime";
         }
       })();
     </script>

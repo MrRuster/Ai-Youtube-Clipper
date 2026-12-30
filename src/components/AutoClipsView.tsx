@@ -140,34 +140,72 @@ export function AutoClipsView({
   onExportClip,
 }: AutoClipsViewProps) {
   const [selectedClipIds, setSelectedClipIds] = useState<Set<string>>(() => new Set());
+  const [clipListTab, setClipListTab] = useState<"unreviewed" | "reviewed">("unreviewed");
   const [activeIndex, setActiveIndex] = useState(0);
   const [slideDirection, setSlideDirection] = useState<1 | -1>(1);
   const showYouTubeButton = isYouTubeUrl(sourceUrl);
 
-  const safeIndex = clips.length > 0 ? Math.min(activeIndex, clips.length - 1) : 0;
+  const unreviewedClips = useMemo(
+    () => clips.filter((c) => !reviewedClipIds.has(c.id)),
+    [clips, reviewedClipIds]
+  );
+  const reviewedClips = useMemo(
+    () => clips.filter((c) => reviewedClipIds.has(c.id)),
+    [clips, reviewedClipIds]
+  );
+  const visibleClips = clipListTab === "unreviewed" ? unreviewedClips : reviewedClips;
+
+  const safeIndex = visibleClips.length > 0 ? Math.min(activeIndex, visibleClips.length - 1) : 0;
 
   useEffect(() => {
-    if (clips.length === 0 && activeIndex !== 0) {
+    if (visibleClips.length === 0 && activeIndex !== 0) {
       setActiveIndex(0);
-    } else if (clips.length > 0 && activeIndex >= clips.length) {
-      setActiveIndex(clips.length - 1);
+    } else if (visibleClips.length > 0 && activeIndex >= visibleClips.length) {
+      setActiveIndex(visibleClips.length - 1);
     }
-  }, [clips.length, activeIndex]);
+  }, [visibleClips.length, activeIndex]);
+
+  const handleSwitchListTab = useCallback(
+    (nextTab: "unreviewed" | "reviewed") => {
+      if (nextTab === clipListTab) return;
+      onPauseAudio();
+      setSelectedClipIds(new Set());
+      setClipListTab(nextTab);
+      setActiveIndex(0);
+    },
+    [clipListTab, onPauseAudio]
+  );
+
+  const handleToggleReviewedWithCleanup = useCallback(
+    (clipId: string) => {
+      if (activePlayingClipId === clipId) {
+        onPauseAudio();
+      }
+      setSelectedClipIds((prev) => {
+        if (!prev.has(clipId)) return prev;
+        const next = new Set(prev);
+        next.delete(clipId);
+        return next;
+      });
+      onToggleReviewedClip(clipId);
+    },
+    [activePlayingClipId, onPauseAudio, onToggleReviewedClip]
+  );
 
   const goToIndex = useCallback(
     (nextIdx: number, dir: 1 | -1) => {
-      if (clips.length <= 1) return;
-      const clamped = (nextIdx + clips.length) % clips.length;
+      if (visibleClips.length <= 1) return;
+      const clamped = (nextIdx + visibleClips.length) % visibleClips.length;
       if (clamped === safeIndex) return;
       onPauseAudio();
       setSlideDirection(dir);
       setActiveIndex(clamped);
     },
-    [clips.length, safeIndex, onPauseAudio]
+    [visibleClips.length, safeIndex, onPauseAudio]
   );
 
   useEffect(() => {
-    if (clips.length <= 1) return;
+    if (visibleClips.length <= 1) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isTyping =
@@ -175,7 +213,7 @@ export function AutoClipsView({
         target?.tagName === "TEXTAREA" ||
         target?.tagName === "SELECT" ||
         target?.isContentEditable;
-      if (isTyping || document.querySelector('[data-caption-modal="true"]')) return;
+      if (isTyping || document.querySelector('[aria-current="page"][title="Studio"]')) return;
 
       if (e.key === "ArrowLeft") {
         e.preventDefault();
@@ -187,18 +225,18 @@ export function AutoClipsView({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [clips.length, safeIndex, goToIndex]);
+  }, [visibleClips.length, safeIndex, goToIndex]);
 
   const validSelectedIds = useMemo(() => {
-    const existing = new Set(clips.map((c) => c.id));
+    const existing = new Set(visibleClips.map((c) => c.id));
     const filtered = new Set<string>();
     for (const id of selectedClipIds) {
       if (existing.has(id)) filtered.add(id);
     }
     return filtered;
-  }, [clips, selectedClipIds]);
+  }, [visibleClips, selectedClipIds]);
 
-  const allSelected = clips.length > 0 && validSelectedIds.size === clips.length;
+  const allSelected = visibleClips.length > 0 && validSelectedIds.size === visibleClips.length;
 
   const handleToggleSelectClip = (clipId: string) => {
     setSelectedClipIds((prev) => {
@@ -216,7 +254,7 @@ export function AutoClipsView({
     if (allSelected) {
       setSelectedClipIds(new Set());
     } else {
-      setSelectedClipIds(new Set(clips.map((c) => c.id)));
+      setSelectedClipIds(new Set(visibleClips.map((c) => c.id)));
     }
   };
 
@@ -331,7 +369,7 @@ export function AutoClipsView({
         )}
         <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
           <div
-            className="h-full rounded-full bg-white transition-[width] duration-200"
+            className="studio-progress h-full rounded-full bg-white transition-[width] duration-200"
             style={{ width: `${Math.max(2, Math.min(100, relookingClips || findingMoreClips ? relookProgress : progressPct))}%` }}
           />
         </div>
@@ -340,7 +378,7 @@ export function AutoClipsView({
 
   const wideClearance = navLayout === "left" ? "pl-[256px] pr-8" : "px-6";
   const centeredCarouselClearance =
-    navLayout === "left" ? "pl-[256px] pr-8 min-[1500px]:px-8" : "px-8";
+    navLayout === "left" ? "pl-[256px] pr-8" : "px-8";
   const centeredEmptyClearance =
     navLayout === "left" ? "pl-[256px] pr-8 min-[1280px]:px-6" : "px-6";
 
@@ -376,12 +414,12 @@ export function AutoClipsView({
                   type="button"
                   disabled={relookingClips}
                   onClick={onAiRelook}
-                  className="inline-flex items-center gap-2 rounded-full studio-accent-pill px-5 py-2 text-xs font-semibold text-white shadow-[0_0_24px_-6px_rgba(236,72,153,0.7)] transition-transform hover:scale-[1.02] disabled:opacity-50"
+                  className="inline-flex items-center gap-2 rounded-full border border-white/[0.12] bg-white/[0.05] px-5 py-2 text-xs font-semibold text-[#F5F5FA] transition-colors hover:bg-white/[0.1] disabled:opacity-50"
                 >
                   {relookingClips ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin studio-accent-text" />
                   ) : (
-                    <Sparkles className="h-3.5 w-3.5" />
+                    <Sparkles className="h-3.5 w-3.5 studio-accent-text" />
                   )}
                   <span>{relookingClips ? "AI Relooking..." : "AI Relook"}</span>
                 </button>
@@ -389,12 +427,12 @@ export function AutoClipsView({
                   type="button"
                   disabled={findingMoreClips || relookingClips}
                   onClick={onFindMoreClips}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-400/15 px-4 py-2 text-xs font-semibold text-cyan-100 transition-colors hover:bg-cyan-400/25 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.05] px-4 py-2 text-xs font-semibold text-[#F5F5FA] transition-colors hover:bg-white/[0.1] disabled:opacity-50"
                 >
                   {findingMoreClips ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin studio-accent-text" />
                   ) : (
-                    <PlusCircle className="h-3.5 w-3.5" />
+                    <PlusCircle className="h-3.5 w-3.5 studio-accent-text" />
                   )}
                   <span>{findingMoreClips ? "Scanning Script..." : "Find Clips from Script"}</span>
                 </button>
@@ -433,14 +471,14 @@ export function AutoClipsView({
     totalDuration > 0
       ? totalDuration
       : clips.reduce((m, c) => Math.max(m, c.end_sec), 0) + 60;
-  const reviewedCount = clips.filter((c) => reviewedClipIds.has(c.id)).length;
+  const reviewedCount = reviewedClips.length;
 
   return (
     <div className="flex flex-1 flex-col space-y-4">
       <div className={`mx-auto w-full max-w-[1720px] space-y-4 ${wideClearance}`}>
         {renderProcessingBanner()}
 
-        {/* Single-Row Top Toolbar: Left Stats/Select | Centered Find More Clips | Right Reprocess/Export */}
+        {/* Single-Row Top Toolbar: Left Stats/Select | Right Reprocess/AI */}
         <div
           className={`flex w-full flex-nowrap items-center justify-between rounded-3xl glass-panel shadow-glass ${
             isCompactNav ? "gap-2 px-4 py-3" : "gap-3 px-6 py-4"
@@ -452,26 +490,40 @@ export function AutoClipsView({
             isCompactNav ? "gap-1.5" : "gap-2.5"
           }`}
         >
-          <span
-            className={`inline-flex ${pillHeight} shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-indigo-400/30 bg-indigo-500/15 ${pillPad} font-medium tabular-nums text-indigo-200`}
+          <button
+            type="button"
+            onClick={() => handleSwitchListTab("unreviewed")}
+            title="Show unreviewed clips"
+            className={`inline-flex ${pillHeight} shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full ${pillPad} font-semibold tabular-nums transition-all ${
+              clipListTab === "unreviewed"
+                ? "studio-accent-pill hover:brightness-110"
+                : "border border-white/[0.12] bg-white/[0.05] text-[#F5F5FA] hover:bg-white/[0.1]"
+            }`}
           >
-            <Sparkles className="h-4 w-4 shrink-0 text-cyan-300" />
-            <span>{clips.length} Clips Found</span>
-          </span>
-          <span
-            className={`inline-flex ${pillHeight} shrink-0 items-center whitespace-nowrap rounded-full border border-white/[0.08] bg-white/[0.04] ${pillPad} font-medium tabular-nums text-zinc-300`}
+            <Sparkles className="h-4 w-4 shrink-0" />
+            <span>{unreviewedClips.length} Clips Found</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSwitchListTab("reviewed")}
+            title="Show reviewed clips"
+            className={`inline-flex ${pillHeight} shrink-0 items-center whitespace-nowrap rounded-full ${pillPad} font-semibold tabular-nums transition-all ${
+              clipListTab === "reviewed"
+                ? "studio-accent-pill hover:brightness-110"
+                : "border border-white/[0.12] bg-white/[0.05] text-[#F5F5FA] hover:bg-white/[0.1]"
+            }`}
           >
             {reviewedCount}/{clips.length} Reviewed
-          </span>
+          </button>
 
           <button
             type="button"
-            disabled={isProcessing}
+            disabled={isProcessing || visibleClips.length === 0}
             onClick={handleToggleSelectAll}
-            className={`inline-flex ${pillHeight} shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border ${pillPad} font-medium transition-colors disabled:opacity-45 disabled:pointer-events-none ${
+            className={`inline-flex ${pillHeight} shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full ${pillPad} font-semibold transition-all disabled:opacity-45 disabled:pointer-events-none ${
               allSelected
-                ? "border-white/40 bg-white text-[#0A0A0F]"
-                : "border-white/[0.12] bg-white/[0.05] text-[#F5F5FA] hover:bg-white/[0.1]"
+                ? "studio-accent-pill hover:brightness-110"
+                : "border border-white/[0.12] bg-white/[0.05] text-[#F5F5FA] hover:bg-white/[0.1]"
             }`}
           >
             <CheckSquare className="h-4 w-4 shrink-0" />
@@ -499,21 +551,27 @@ export function AutoClipsView({
           )}
         </div>
 
-        {/* Center Zone: AI Relook + Find More Clips */}
-        <div className="mx-auto flex shrink-0 items-center justify-center gap-2">
+        {/* Right Zone: Language + Reprocess Audio -> AI Relook -> Find More Clips */}
+        <div
+          className={`flex shrink-0 flex-nowrap items-center ${
+            isCompactNav ? "gap-1.5" : "gap-2.5"
+          }`}
+        >
+          {renderReprocessControls()}
+
           <button
             type="button"
             disabled={isProcessing || relookingClips || !hasTranscript}
             onClick={onAiRelook}
             title="Re-run the local GPU LLM (Gemma 4 E4B Q4_K_M via CUDA llama.cpp) on the transcript only to re-pick all auto clips"
-            className={`inline-flex ${pillHeight} shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full studio-accent-pill font-semibold text-white shadow-sm transition-all hover:brightness-110 disabled:opacity-45 disabled:pointer-events-none ${
-              isCompactNav ? "px-3.5 text-[13px]" : "px-5 text-sm"
+            className={`inline-flex ${pillHeight} shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-white/[0.12] bg-white/[0.05] font-semibold text-[#F5F5FA] transition-colors hover:bg-white/[0.1] disabled:opacity-45 disabled:pointer-events-none ${
+              isCompactNav ? "px-3 text-[13px]" : "px-4 text-sm"
             }`}
           >
             {relookingClips ? (
-              <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin studio-accent-text" />
             ) : (
-              <Sparkles className="h-4 w-4 shrink-0" />
+              <Sparkles className="h-4 w-4 shrink-0 studio-accent-text" />
             )}
             <span>{relookingClips ? "AI Relooking..." : "AI Relook"}</span>
           </button>
@@ -527,14 +585,14 @@ export function AutoClipsView({
                 ? "No more strong clip moments found in this video"
                 : "Run the local GPU LLM (Gemma 4 E4B) to find additional distinct moments not already selected"
             }
-            className={`inline-flex ${pillHeight} shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-cyan-400/40 bg-cyan-400/15 font-semibold text-cyan-100 shadow-sm transition-all hover:bg-cyan-400/25 disabled:opacity-45 disabled:pointer-events-none ${
-              isCompactNav ? "px-4 text-[13px]" : "px-6 text-sm"
+            className={`inline-flex ${pillHeight} shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-white/[0.12] bg-white/[0.05] font-semibold text-[#F5F5FA] transition-colors hover:bg-white/[0.1] disabled:opacity-45 disabled:pointer-events-none ${
+              isCompactNav ? "px-3 text-[13px]" : "px-4 text-sm"
             }`}
           >
             {findingMoreClips ? (
-              <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin studio-accent-text" />
             ) : (
-              <PlusCircle className="h-4 w-4 shrink-0" />
+              <PlusCircle className="h-4 w-4 shrink-0 studio-accent-text" />
             )}
             <span>
               {findingMoreClips
@@ -544,15 +602,6 @@ export function AutoClipsView({
                   : "Find More Clips"}
             </span>
           </button>
-        </div>
-
-        {/* Right Zone */}
-        <div
-          className={`flex shrink-0 flex-nowrap items-center ${
-            isCompactNav ? "gap-1.5" : "gap-2.5"
-          }`}
-        >
-          {renderReprocessControls()}
         </div>
       </div>
 
@@ -576,23 +625,65 @@ export function AutoClipsView({
 
       {/* Single Centered Studio Clip Carousel */}
       {(() => {
-        const clip = clips[safeIndex];
+        if (visibleClips.length === 0) {
+          return (
+            <div
+              className={`flex flex-1 flex-col items-center justify-center py-6 ${centeredCarouselClearance}`}
+            >
+              <div className="mx-auto flex w-full max-w-xl flex-col items-center justify-center rounded-3xl glass-panel px-8 py-14 text-center shadow-glass">
+                {clipListTab === "unreviewed" ? (
+                  <>
+                    <CheckCircle2 className="h-8 w-8 studio-accent-text" />
+                    <h3 className="mt-3 text-base font-semibold text-[#F5F5FA]">
+                      All Clips Reviewed
+                    </h3>
+                    <p className="mt-1.5 max-w-md text-xs text-zinc-300">
+                      Every clip in Clips Found has been reviewed. Open Reviewed to revisit them, or run Find More Clips.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchListTab("reviewed")}
+                      className="mt-5 inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-5 py-2 text-xs font-semibold transition-transform hover:scale-[1.02]"
+                    >
+                      <span>View Reviewed ({reviewedClips.length})</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <Clapperboard className="h-8 w-8 text-zinc-400" />
+                    <h3 className="mt-3 text-base font-semibold text-[#F5F5FA]">
+                      No Reviewed Clips Yet
+                    </h3>
+                    <p className="mt-1.5 max-w-md text-xs text-zinc-300">
+                      Click Review on any clip in Clips Found and it will move here.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchListTab("unreviewed")}
+                      className="mt-5 inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-5 py-2 text-xs font-semibold transition-transform hover:scale-[1.02]"
+                    >
+                      <span>Back to Clips Found ({unreviewedClips.length})</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        }
+
+        const clip = visibleClips[safeIndex];
         if (!clip) return null;
         const isReviewed = reviewedClipIds.has(clip.id);
         return (
           <div
-            className={`flex flex-1 flex-col items-center justify-center gap-5 py-6 ${centeredCarouselClearance}`}
+            className={`flex flex-1 flex-col items-center justify-center py-4 ${centeredCarouselClearance}`}
           >
-            <div className="flex items-center justify-center">
-              <span className="rounded-full border border-white/[0.14] bg-white/[0.06] px-5 py-1.5 font-mono text-lg font-semibold tracking-tight text-white shadow-sm">
-                Clip {safeIndex + 1} of {clips.length}
-              </span>
-            </div>
-
             <div className="flex w-full items-center justify-center gap-6">
               <button
                 type="button"
-                disabled={clips.length <= 1}
+                disabled={visibleClips.length <= 1}
                 onClick={() => goToIndex(safeIndex - 1, -1)}
                 aria-label="Previous clip"
                 title="Previous clip (Left Arrow)"
@@ -601,7 +692,7 @@ export function AutoClipsView({
                 <ChevronLeft className="h-6 w-6" />
               </button>
 
-              <div className="w-full max-w-[820px] overflow-hidden">
+              <div className="clip-width min-w-0 overflow-hidden">
                 <AnimatePresence mode="wait" initial={false}>
                   <motion.div
                     key={clip.id}
@@ -633,20 +724,17 @@ export function AutoClipsView({
                       selected={validSelectedIds.has(clip.id)}
                       onToggleSelect={handleToggleSelectClip}
                       onDeleteClip={handleDeleteSingle}
-                      cardClassName={
-                        isReviewed
-                          ? "border-emerald-400/25 bg-emerald-950/10 hover:border-emerald-400/40"
-                          : "hover:border-white/20"
-                      }
+                      cardClassName="hover:border-white/20"
+                      clipStatusLabel={`Clip ${safeIndex + 1} of ${visibleClips.length}`}
                       headerAction={
                         <button
                           type="button"
-                          onClick={() => onToggleReviewedClip(clip.id)}
-                          title={isReviewed ? "Marked as reviewed (click to unmark)" : "Mark clip as reviewed"}
-                          className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 font-mono text-[10px] font-semibold transition-colors ${
+                          onClick={() => handleToggleReviewedWithCleanup(clip.id)}
+                          title={isReviewed ? "Marked as reviewed (click to move back to Clips Found)" : "Mark clip as reviewed and move to Reviewed"}
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-1 font-mono text-[10px] font-semibold transition-all ${
                             isReviewed
-                              ? "border-emerald-400/45 bg-emerald-500/20 text-emerald-200"
-                              : "border-white/[0.1] bg-white/[0.04] text-zinc-300 hover:border-white/25 hover:text-[#F5F5FA]"
+                              ? "studio-accent-pill hover:brightness-110"
+                              : "border border-white/[0.1] bg-white/[0.04] text-zinc-300 hover:border-white/25 hover:text-[#F5F5FA]"
                           }`}
                         >
                           {isReviewed ? (
@@ -677,7 +765,7 @@ export function AutoClipsView({
 
               <button
                 type="button"
-                disabled={clips.length <= 1}
+                disabled={visibleClips.length <= 1}
                 onClick={() => goToIndex(safeIndex + 1, 1)}
                 aria-label="Next clip"
                 title="Next clip (Right Arrow)"

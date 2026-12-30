@@ -7,7 +7,6 @@ import {
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Clapperboard,
@@ -21,7 +20,6 @@ import {
   RotateCcw,
   Scissors,
   Sliders,
-  Subtitles,
   Trash2,
   X,
 } from "lucide-react";
@@ -63,6 +61,7 @@ export interface CaptionModalPending {
 }
 
 interface CaptionPreviewModalProps {
+  active: boolean;
   pending: CaptionModalPending | null;
   segments: Segment[];
   selectedLanguage: LanguageMode;
@@ -76,8 +75,8 @@ interface CaptionPreviewModalProps {
   ) => void;
 }
 
-const COLOR_SWATCHES = ["#FFFFFF", "#FACC15", "#22D3EE", "#F472B6", "#4ADE80", "#000000"];
-const CAPTION_STYLE_STORAGE_KEY = "yttcliper.captionStyle.v1";
+const CAPTION_STYLE_STORAGE_KEY = "clipdive.captionStyle.v1";
+const LEGACY_CAPTION_STYLE_STORAGE_KEY = "yttcliper.captionStyle.v1";
 
 function loadSavedCaptionStyle(
   aspect: ClipAspectRatio,
@@ -87,7 +86,9 @@ function loadSavedCaptionStyle(
   const bounds = getFontSizeBounds(aspect, playResY);
   if (typeof window === "undefined") return defaults;
   try {
-    const raw = window.localStorage.getItem(CAPTION_STYLE_STORAGE_KEY);
+    const raw =
+      window.localStorage.getItem(CAPTION_STYLE_STORAGE_KEY) ??
+      window.localStorage.getItem(LEGACY_CAPTION_STYLE_STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<CaptionStyleConfig>;
     if (!parsed || typeof parsed !== "object") return defaults;
@@ -232,6 +233,7 @@ interface EditingCueTime {
 }
 
 export function CaptionPreviewModal({
+  active,
   pending,
   segments,
   selectedLanguage,
@@ -240,7 +242,7 @@ export function CaptionPreviewModal({
   onExportWithoutCaptions,
   onExportWithCaptions,
 }: CaptionPreviewModalProps) {
-  const open = pending !== null;
+  const open = active && pending !== null;
   const startSec = pending?.startSec ?? 0;
   const endSec = pending?.endSec ?? 1;
   const clipDuration = Math.max(0.5, roundTenths(endSec - startSec));
@@ -562,6 +564,7 @@ export function CaptionPreviewModal({
   // Playback loop (synced to modalAudioRef if audioStreamUrl is present, otherwise RAF timer)
   useEffect(() => {
     if (!open || !isPlaying) {
+      if (!open) setIsPlaying(false);
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
@@ -1017,10 +1020,10 @@ export function CaptionPreviewModal({
 
   const previewStageContainerStyle: CSSProperties =
     aspectRatio === "9:16" || aspectRatio === "9:16+cam"
-      ? { aspectRatio: "9 / 16", height: "min(56vh, 520px)", maxWidth: "100%" }
+      ? { aspectRatio: "9 / 16", height: "min(66vh, 620px)", maxWidth: "100%" }
       : aspectRatio === "1:1" || aspectRatio === "1:1+cam"
-        ? { aspectRatio: "1 / 1", height: "min(50vh, 430px)", maxWidth: "100%" }
-        : { aspectRatio: `${resolution.width} / ${resolution.height}`, width: "100%", maxHeight: "46vh" };
+        ? { aspectRatio: "1 / 1", height: "min(56vh, 480px)", maxWidth: "100%" }
+        : { aspectRatio: `${resolution.width} / ${resolution.height}`, width: "100%", maxHeight: "52vh" };
 
   const safeAreaStyle: CSSProperties = {
     left: `${(margins.marginL / resolution.width) * 100}%`,
@@ -1091,16 +1094,8 @@ export function CaptionPreviewModal({
     );
   };
 
-  const modalNode = (
-    <div
-      data-caption-modal="true"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-md"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) {
-          onCancel();
-        }
-      }}
-    >
+  return (
+    <section aria-label="Caption Studio" className="flex min-h-0 w-full flex-1 justify-center">
       {audioStreamUrl && (
         <audio
           ref={modalAudioRef}
@@ -1110,30 +1105,23 @@ export function CaptionPreviewModal({
         />
       )}
 
-      <div className="flex max-h-[92vh] w-full max-w-[1220px] flex-col overflow-hidden rounded-3xl glass-capsule shadow-omnibar">
-        {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] px-6 py-4">
-          <div className="min-w-0 flex items-center gap-3">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-400/15 px-3 py-1 font-mono text-[11px] font-semibold text-cyan-200">
-              <Subtitles className="h-3.5 w-3.5" />
-              <span>Caption Studio</span>
-            </span>
-          </div>
-
+      <div className="caption-studio flex min-h-[740px] w-full max-w-[1740px] flex-col overflow-hidden rounded-3xl glass-capsule shadow-omnibar">
+        {/* Minimal Top Header (close button only; section name lives in top nav) */}
+        <div className="flex items-center justify-end border-b border-white/[0.08] px-5 py-3">
           <button
             type="button"
             onClick={onCancel}
-            aria-label="Close caption preview modal"
+            aria-label="Close Studio"
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/[0.1] bg-white/[0.05] text-zinc-300 transition-colors hover:bg-white/[0.14] hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Two-Pane Body */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-hidden p-5 lg:grid-cols-[440px_1fr]">
-          {/* Left Pane: Ratio-Matched Live Preview */}
-          <div className="flex flex-col justify-between gap-3 overflow-y-auto rounded-2xl border border-white/[0.08] bg-black/40 p-4">
+        {/* Three-Pane Body: Live Preview (Left) | Captions (Center) | Caption Style (Right) */}
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-hidden p-4 lg:grid-cols-[minmax(360px,430px)_minmax(0,1fr)_minmax(320px,360px)] xl:gap-5 xl:p-5">
+          {/* Left Pane: Ratio-Matched Live Preview + Play/Scrubber directly beneath Safe Area */}
+          <div className="flex flex-col gap-3 overflow-y-auto rounded-2xl border border-white/[0.08] bg-black/40 p-4">
             <div className="flex items-center justify-between gap-2">
               <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
                 Live Ratio Preview
@@ -1160,7 +1148,7 @@ export function CaptionPreviewModal({
                   onClick={() => setShowSafeArea((v) => !v)}
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
                     showSafeArea
-                      ? "border-cyan-400/40 bg-cyan-400/15 text-cyan-200"
+                      ? "studio-selected-soft"
                       : "border-white/[0.1] bg-white/[0.05] text-zinc-300 hover:text-white"
                   }`}
                 >
@@ -1170,8 +1158,8 @@ export function CaptionPreviewModal({
               </div>
             </div>
 
-            {/* Ratio Frame Stage */}
-            <div className="flex flex-1 items-center justify-center py-1">
+            {/* Ratio Frame Stage + Attached Play/Scrubber Directly Below */}
+            <div className="flex flex-1 flex-col items-center justify-center gap-3.5 py-1">
               <div
                 ref={stageRef}
                 style={previewStageContainerStyle}
@@ -1195,12 +1183,12 @@ export function CaptionPreviewModal({
                   <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[#07070B] px-4 text-center">
                     {frameLoading ? (
                       <>
-                        <Loader2 className="h-6 w-6 animate-spin text-cyan-300" />
+                        <Loader2 className="h-6 w-6 animate-spin studio-accent-text" />
                         <span className="text-[11px] text-zinc-400">Loading preview frame...</span>
                       </>
                     ) : (
                       <>
-                        <div className="h-12 w-3/4 rounded-full bg-gradient-to-r from-indigo-500/30 via-pink-500/30 to-cyan-500/30 blur-md" />
+                        <div className="h-12 w-3/4 rounded-full bg-white/[0.06] blur-md" />
                         <span className="text-[11px] font-medium text-zinc-400">
                           {frameError ? "Audio / Timeline Preview" : "Audio Waveform Canvas"}
                         </span>
@@ -1213,7 +1201,7 @@ export function CaptionPreviewModal({
                 {showSafeArea && (
                   <div
                     style={safeAreaStyle}
-                    className="pointer-events-none absolute z-10 rounded-lg border border-dashed border-cyan-300/60"
+                    className="caption-safe-area pointer-events-none absolute z-10 rounded-lg border border-dashed border-cyan-300/60"
                   >
                     <span className="absolute left-1.5 top-1 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-cyan-200">
                       SAFE AREA
@@ -1224,84 +1212,71 @@ export function CaptionPreviewModal({
                 {/* Active Caption Cue Overlay */}
                 {renderCaptionOverlay()}
               </div>
-            </div>
 
-            {/* Scrubber & Play/Pause Controls */}
-            <div className="space-y-2 rounded-2xl border border-white/[0.08] bg-black/35 px-3.5 py-3">
-              <div className="flex items-center font-mono text-[11px]">
-                <span className="font-semibold text-white tabular-nums">
-                  {formatDurationDetailed(playhead)} / {formatDurationDetailed(clipDuration)}
-                </span>
-              </div>
+              {/* Scrubber & Play/Pause Controls directly beneath Safe Area preview */}
+              <div className="w-full space-y-2 rounded-2xl border border-white/[0.08] bg-black/35 px-3.5 py-3">
+                <div className="flex items-center font-mono text-xs">
+                  <span className="font-semibold text-white tabular-nums">
+                    {formatDurationDetailed(playhead)} / {formatDurationDetailed(clipDuration)}
+                  </span>
+                </div>
 
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={togglePlayback}
-                  aria-label={isPlaying ? "Pause preview" : "Play preview"}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white text-[#0A0A0F] transition-colors hover:bg-zinc-200"
-                >
-                  {isPlaying ? (
-                    <Pause className="h-4 w-4 fill-current" />
-                  ) : (
-                    <Play className="h-4 w-4 fill-current ml-0.5" />
-                  )}
-                </button>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={togglePlayback}
+                    aria-label={isPlaying ? "Pause preview" : "Play preview"}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-[#0A0A0F] transition-colors hover:bg-zinc-200"
+                  >
+                    {isPlaying ? (
+                      <Pause className="h-4 w-4 fill-current" />
+                    ) : (
+                      <Play className="h-4 w-4 fill-current ml-0.5" />
+                    )}
+                  </button>
 
-                <input
-                  type="range"
-                  min={0}
-                  max={clipDuration}
-                  step={0.05}
-                  value={Math.min(clipDuration, Math.max(0, playhead))}
-                  onChange={(e) => {
-                    setSelectedCueId(null);
-                    setIsPlaying(false);
-                    jumpToPlayhead(parseFloat(e.target.value));
-                  }}
-                  aria-label="Caption preview scrubber"
-                  style={{
-                    background: `linear-gradient(to right, #22d3ee ${(playhead / Math.max(0.1, clipDuration)) * 100}%, rgba(255,255,255,0.2) ${(playhead / Math.max(0.1, clipDuration)) * 100}%)`,
-                  }}
-                  className="mono-slider-lg flex-1 rounded-full"
-                />
+                  <input
+                    type="range"
+                    min={0}
+                    max={clipDuration}
+                    step={0.05}
+                    value={Math.min(clipDuration, Math.max(0, playhead))}
+                    onChange={(e) => {
+                      setSelectedCueId(null);
+                      setIsPlaying(false);
+                      jumpToPlayhead(parseFloat(e.target.value));
+                    }}
+                    aria-label="Caption preview scrubber"
+                    style={{
+                      background: `linear-gradient(to right, var(--studio-accent) ${(playhead / Math.max(0.1, clipDuration)) * 100}%, rgba(255,255,255,0.2) ${(playhead / Math.max(0.1, clipDuration)) * 100}%)`,
+                    }}
+                    className="mono-slider-lg flex-1 rounded-full"
+                  />
+                </div>
               </div>
             </div>
           </div>
 
-          {/* Right Pane: Per-Second Caption List & Style Controls */}
+          {/* Center Pane: Larger Caption Cues List */}
           <div className="flex min-h-0 flex-col gap-3 overflow-hidden">
-            {/* Cue Toolbar */}
-            <div className="flex items-center justify-end gap-2 rounded-2xl border border-white/[0.08] bg-black/35 px-4 py-2.5">
-              <button
-                type="button"
-                onClick={handleResetToAuto}
-                className="inline-flex items-center gap-1 rounded-full border border-white/[0.12] bg-white/[0.05] px-3 py-1 text-xs font-medium text-zinc-200 hover:bg-white/[0.12]"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                <span>Reset to Auto</span>
-              </button>
-            </div>
-
-            {/* Per-Second Caption Cues List */}
             <div
               ref={cuesListRef}
-              className={`min-h-[180px] flex-1 space-y-2 overflow-y-auto pr-1 ${
+              className={`min-h-[240px] flex-1 space-y-3 overflow-y-auto pr-1 ${
                 dragState ? "select-none" : ""
               }`}
             >
               {cues.length === 0 ? (
-                <div className="flex h-full min-h-[140px] flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.12] bg-black/25 p-6 text-center">
-                  <p className="text-xs font-medium text-zinc-300">
+                <div className="flex h-full min-h-[200px] flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.12] bg-black/25 p-6 text-center">
+                  <p className="text-sm font-medium text-zinc-300">
                     No caption cues in this clip range.
                   </p>
                   <button
                     type="button"
                     onClick={() => handleInsertCueAfter(0)}
-                    className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-cyan-400/35 bg-cyan-400/15 px-3.5 py-1.5 text-xs font-semibold text-cyan-100 hover:bg-cyan-400/25"
+                    className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.06] px-3 text-xs font-medium text-zinc-200 hover:border-white/25 hover:text-white"
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    <span>Add First Cue</span>
+                    <span>Add Cue</span>
                   </button>
                 </div>
               ) : (
@@ -1339,11 +1314,11 @@ export function CaptionPreviewModal({
                         setIsPlaying(false);
                         jumpToPlayhead(cue.start);
                       }}
-                      className={`relative cursor-pointer rounded-2xl border p-3 transition-colors ${
+                      className={`relative cursor-pointer rounded-2xl border p-4 transition-colors ${
                         isDragged
-                          ? "z-10 scale-[1.01] border-cyan-400/70 bg-cyan-500/[0.12] opacity-80 shadow-[0_10px_28px_-8px_rgba(34,211,238,0.45)] ring-1 ring-cyan-400/60"
+                          ? "z-10 scale-[1.01] border-cyan-400/70 bg-cyan-500/[0.12] opacity-80 ring-1 ring-cyan-400/60"
                           : isActive
-                            ? "border-cyan-400/55 bg-cyan-400/[0.09]"
+                            ? "border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)]"
                             : dragState
                               ? "border-white/[0.08] bg-black/30"
                               : "border-white/[0.08] bg-black/30 hover:border-white/20"
@@ -1362,31 +1337,31 @@ export function CaptionPreviewModal({
                         </div>
                       )}
 
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2.5">
+                        <div className="flex flex-wrap items-center gap-2.5">
                           <button
                             type="button"
                             onPointerDown={(e) => handleGripPointerDown(e, cue.id, idx)}
                             onClick={(e) => e.stopPropagation()}
                             title="Drag to reorder cue"
                             aria-label={`Drag to reorder cue #${idx + 1}`}
-                            className="flex h-6 w-5 shrink-0 touch-none select-none cursor-grab items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-200 active:cursor-grabbing active:text-cyan-300"
+                            className="flex h-7 w-6 shrink-0 touch-none select-none cursor-grab items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-200 active:cursor-grabbing active:text-cyan-300"
                           >
-                            <GripVertical className="h-3.5 w-3.5" />
+                            <GripVertical className="h-4 w-4" />
                           </button>
 
-                          <span className="font-mono text-[11px] font-semibold text-zinc-400">
+                          <span className="font-mono text-xs font-semibold text-zinc-300">
                             #{idx + 1}
                           </span>
-                          <span className="rounded-full bg-white/[0.06] px-2 py-0.5 font-mono text-[10px] text-zinc-200 tabular-nums">
+                          <span className="rounded-full bg-white/[0.06] px-3 py-1 font-mono text-xs text-zinc-200 tabular-nums">
                             {formatDurationDetailed(cue.start)} – {formatDurationDetailed(cue.end)}
                           </span>
 
                           <div
-                            className="flex items-center gap-1 font-mono text-[10px]"
+                            className="flex items-center gap-2 font-mono text-xs"
                             onClick={(e) => e.stopPropagation()}
                           >
-                            <label className="flex items-center gap-1 text-zinc-400">
+                            <label className="flex items-center gap-1.5 text-zinc-300 font-medium">
                               <span>Start</span>
                               <input
                                 type="text"
@@ -1451,10 +1426,10 @@ export function CaptionPreviewModal({
                                 }}
                                 placeholder="0.0"
                                 title="Seconds (e.g. 2.6, 10.25) or MM:SS (e.g. 0:12.5). Enter to apply, Esc to cancel."
-                                className="w-16 rounded-lg border border-white/[0.12] bg-black/50 px-1.5 py-0.5 text-[11px] text-white tabular-nums focus:border-cyan-400/60 focus:outline-none"
+                                className="w-[88px] rounded-xl border border-white/[0.14] bg-black/50 px-2.5 py-1.5 text-sm font-semibold text-white tabular-nums focus:border-[var(--studio-accent-border)] focus:outline-none"
                               />
                             </label>
-                            <label className="flex items-center gap-1 text-zinc-400">
+                            <label className="flex items-center gap-1.5 text-zinc-300 font-medium">
                               <span>End</span>
                               <input
                                 type="text"
@@ -1519,42 +1494,45 @@ export function CaptionPreviewModal({
                                 }}
                                 placeholder="0.0"
                                 title="Seconds (e.g. 4.8, 10.25) or MM:SS (e.g. 0:12.5). Cascades to next cue start. Enter to apply, Esc to cancel."
-                                className="w-16 rounded-lg border border-white/[0.12] bg-black/50 px-1.5 py-0.5 text-[11px] text-white tabular-nums focus:border-cyan-400/60 focus:outline-none"
+                                className="w-[88px] rounded-xl border border-white/[0.14] bg-black/50 px-2.5 py-1.5 text-sm font-semibold text-white tabular-nums focus:border-[var(--studio-accent-border)] focus:outline-none"
                               />
                             </label>
                           </div>
                         </div>
 
                         <div
-                          className="flex items-center gap-1"
+                          className="flex items-center gap-1.5"
                           onClick={(e) => e.stopPropagation()}
                         >
                           <button
                             type="button"
                             onClick={() => handleInsertCueAfter(idx)}
                             title="Insert new cue below"
-                            aria-label={`Insert new cue after #${idx + 1}`}
-                            className="flex h-6 w-6 items-center justify-center rounded-full border border-cyan-400/35 bg-cyan-400/12 text-cyan-200 transition-colors hover:border-cyan-400/60 hover:bg-cyan-400/25 hover:text-white"
+                            aria-label={`Add cue after #${idx + 1}`}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.06] px-3 text-xs font-medium text-zinc-200 hover:border-white/25 hover:text-white"
                           >
-                            <Plus className="h-3 w-3" />
+                            <Plus className="h-3.5 w-3.5" />
+                            <span>Add Cue</span>
                           </button>
                           <button
                             type="button"
                             disabled={cue.end - cue.start < 0.2}
                             onClick={() => handleSplitCue(cue.id)}
                             title="Split cue into two"
-                            className="inline-flex h-6 items-center gap-1 rounded-full border border-white/[0.1] bg-white/[0.04] px-2 text-[10px] font-medium text-zinc-300 hover:border-white/25 hover:text-white disabled:opacity-40"
+                            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.06] px-3 text-xs font-medium text-zinc-200 hover:border-white/25 hover:text-white disabled:opacity-40"
                           >
-                            <Scissors className="h-2.5 w-2.5" />
+                            <Scissors className="h-3.5 w-3.5" />
                             <span>Split</span>
                           </button>
                           <button
                             type="button"
                             onClick={() => handleDeleteCue(cue.id)}
                             title="Delete cue"
-                            className="flex h-6 w-6 items-center justify-center rounded-full border border-white/[0.1] bg-white/[0.04] text-zinc-400 hover:border-rose-400/50 hover:bg-rose-500/15 hover:text-rose-300"
+                            aria-label={`Delete cue #${idx + 1}`}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.06] px-3 text-xs font-medium text-zinc-300 hover:border-rose-400/50 hover:bg-rose-500/15 hover:text-rose-200"
                           >
-                            <Trash2 className="h-3 w-3" />
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>Delete</span>
                           </button>
                         </div>
                       </div>
@@ -1574,63 +1552,65 @@ export function CaptionPreviewModal({
                         }}
                         onChange={(e) => handleUpdateCueText(cue.id, e.target.value)}
                         placeholder="Caption text..."
-                        className="mt-2 w-full resize-none rounded-xl border border-white/[0.09] bg-black/45 px-2.5 py-1.5 text-xs leading-snug text-[#F5F5FA] placeholder:text-zinc-500 focus:border-cyan-400/50 focus:outline-none"
+                        className="mt-3 w-full resize-none rounded-xl border border-white/[0.09] bg-black/45 px-4 py-3 text-[17px] leading-relaxed text-[#F5F5FA] placeholder:text-zinc-500 focus:border-[var(--studio-accent-border)] focus:outline-none"
                       />
                     </div>
                   );
                 })
               )}
             </div>
+          </div>
 
-            {/* Style Customization Controls */}
-            <div className="space-y-2.5 rounded-2xl border border-white/[0.08] bg-black/35 p-3.5">
-              <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
-                  <Sliders className="h-3.5 w-3.5 text-cyan-300" />
-                  <span>Caption Style</span>
+          {/* Right Pane: Caption Style Controls */}
+          <div className="flex flex-col gap-3.5 overflow-y-auto rounded-2xl border border-white/[0.08] bg-black/35 p-4">
+            <div className="space-y-1 border-b border-white/[0.07] pb-3">
+              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase tracking-wider text-zinc-200">
+                <Sliders className="h-3.5 w-3.5 studio-accent-text" />
+                <span>Caption Style</span>
+              </span>
+              <p className="font-mono text-[10px] text-zinc-400">
+                Font: Inter (Auto-clamped to Safe Area)
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-3">
+              {/* Font Size + Bold */}
+              <div className="flex items-center gap-2.5 rounded-xl border border-white/[0.07] bg-black/30 px-3 py-2.5">
+                <span className="w-12 shrink-0 text-xs text-zinc-300">Size</span>
+                <input
+                  type="range"
+                  min={fontBounds.min}
+                  max={fontBounds.max}
+                  step={1}
+                  value={Math.min(fontBounds.max, Math.max(fontBounds.min, style.fontSize))}
+                  onChange={(e) =>
+                    updateStyle((s) => ({ ...s, fontSize: parseInt(e.target.value, 10) }))
+                  }
+                  className="mono-slider flex-1"
+                />
+                <span className="w-10 text-right font-mono text-xs text-white tabular-nums">
+                  {style.fontSize}px
                 </span>
-                <span className="font-mono text-[10px] text-zinc-400">
-                  Font: Inter (Auto-clamped to Safe Area)
-                </span>
+                <button
+                  type="button"
+                  onClick={() => updateStyle((s) => ({ ...s, bold: !s.bold }))}
+                  title={style.bold ? "Bold: ON" : "Bold: OFF"}
+                  aria-label="Toggle Bold"
+                  aria-pressed={style.bold}
+                  className={`flex h-7 w-7 items-center justify-center font-bold text-[16px] leading-none transition-colors ${
+                    style.bold
+                      ? "studio-accent-text hover:opacity-85"
+                      : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  B
+                </button>
               </div>
 
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                {/* Font Size + Bold */}
-                <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-black/30 px-2.5 py-1.5">
-                  <span className="text-[11px] text-zinc-300">Size</span>
-                  <input
-                    type="range"
-                    min={fontBounds.min}
-                    max={fontBounds.max}
-                    step={1}
-                    value={Math.min(fontBounds.max, Math.max(fontBounds.min, style.fontSize))}
-                    onChange={(e) =>
-                      updateStyle((s) => ({ ...s, fontSize: parseInt(e.target.value, 10) }))
-                    }
-                    className="mono-slider flex-1"
-                  />
-                  <span className="w-9 text-right font-mono text-[11px] text-white tabular-nums">
-                    {style.fontSize}px
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => updateStyle((s) => ({ ...s, bold: !s.bold }))}
-                    title={style.bold ? "Bold: ON" : "Bold: OFF"}
-                    aria-label="Toggle Bold"
-                    aria-pressed={style.bold}
-                    className={`flex h-6 w-6 items-center justify-center font-bold text-[15px] leading-none transition-colors ${
-                      style.bold
-                        ? "text-emerald-400 hover:text-emerald-300"
-                        : "text-zinc-500 hover:text-zinc-300"
-                    }`}
-                  >
-                    B
-                  </button>
-                </div>
-
-                {/* Vertical Position */}
-                <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-black/30 px-2.5 py-1.5">
-                  <span className="text-[11px] text-zinc-300">Pos Y</span>
+              {/* Vertical Position */}
+              <div className="space-y-2 rounded-xl border border-white/[0.07] bg-black/30 px-3 py-2.5">
+                <div className="flex items-center gap-2.5">
+                  <span className="w-12 shrink-0 text-xs text-zinc-300">Pos Y</span>
                   <input
                     type="range"
                     min={8}
@@ -1645,151 +1625,158 @@ export function CaptionPreviewModal({
                     }
                     className="mono-slider flex-1"
                   />
-                  <div className="flex items-center gap-1">
-                    {[
-                      { label: "Top", val: 14 },
-                      { label: "Mid", val: 50 },
-                      { label: "Bot", val: 84 },
-                    ].map((preset) => (
-                      <button
-                        key={preset.label}
-                        type="button"
-                        onClick={() =>
-                          updateStyle((s) => ({ ...s, verticalPosition: preset.val }))
-                        }
-                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                          Math.abs(style.verticalPosition - preset.val) < 3
-                            ? "bg-white/20 text-white"
-                            : "text-zinc-400 hover:text-white"
-                        }`}
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
-                  </div>
                 </div>
+                <div className="flex items-center justify-end gap-1.5">
+                  {[
+                    { label: "Top", val: 14 },
+                    { label: "Mid", val: 50 },
+                    { label: "Bot", val: 84 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() =>
+                        updateStyle((s) => ({ ...s, verticalPosition: preset.val }))
+                      }
+                      className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] ${
+                        Math.abs(style.verticalPosition - preset.val) < 3
+                          ? "studio-selected font-semibold"
+                          : "bg-white/[0.05] text-zinc-400 hover:text-white"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-                {/* Text Color + Swatches */}
-                <div className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-black/30 px-2.5 py-1.5">
-                  <span className="text-[11px] text-zinc-300">Text</span>
-                  <div className="flex items-center gap-1.5">
-                    {COLOR_SWATCHES.slice(0, 5).map((col) => (
-                      <button
-                        key={col}
-                        type="button"
-                        onClick={() => updateStyle((s) => ({ ...s, textColor: col }))}
-                        style={{ backgroundColor: col }}
-                        className={`h-4 w-4 rounded-full border ${
-                          style.textColor.toUpperCase() === col
-                            ? "border-cyan-300 ring-1 ring-cyan-300"
-                            : "border-white/30"
-                        }`}
-                        aria-label={`Set text color ${col}`}
-                      />
-                    ))}
+              {/* Text Color (Custom Color Picker Only) */}
+              <div className="space-y-2 rounded-xl border border-white/[0.07] bg-black/30 px-3 py-2.5">
+                <span className="block text-xs font-medium text-zinc-300">Text Color</span>
+                <label
+                  title="Pick any custom caption text color"
+                  className="flex h-9 w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-white/[0.12] bg-white/[0.05] px-3 transition-colors hover:border-white/25 hover:bg-white/[0.1]"
+                >
+                  <span className="flex items-center gap-2 text-xs font-medium text-[#F5F5FA]">
+                    <span
+                      className="h-4 w-4 shrink-0 rounded-full border border-white/35 shadow-sm"
+                      style={{
+                        background:
+                          "conic-gradient(from 0deg, #ff4d4d, #facc15, #4ade80, #22d3ee, #6366f1, #f472b6, #ff4d4d)",
+                      }}
+                    />
+                    <span>Custom Color</span>
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span
+                      className="h-4 w-4 rounded-md border border-white/30"
+                      style={{ backgroundColor: style.textColor }}
+                    />
+                    <span className="font-mono text-[11px] font-semibold uppercase text-zinc-200 tabular-nums">
+                      {style.textColor.toUpperCase()}
+                    </span>
+                  </span>
+                  <input
+                    type="color"
+                    value={style.textColor}
+                    onChange={(e) =>
+                      updateStyle((s) => ({ ...s, textColor: e.target.value.toUpperCase() }))
+                    }
+                    aria-label="Custom text color"
+                    className="sr-only"
+                  />
+                </label>
+              </div>
+
+              {/* Outline Width */}
+              <div className="flex items-center gap-2.5 rounded-xl border border-white/[0.07] bg-black/30 px-3 py-2.5">
+                <span className="w-12 shrink-0 text-xs text-zinc-300">Outline</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={10}
+                  step={0.5}
+                  value={style.outlineWidth}
+                  onChange={(e) =>
+                    updateStyle((s) => ({ ...s, outlineWidth: parseFloat(e.target.value) }))
+                  }
+                  className="mono-slider flex-1"
+                />
+                <span className="w-8 text-right font-mono text-xs text-white tabular-nums">
+                  {style.outlineWidth}
+                </span>
+              </div>
+
+              {/* Shadow */}
+              <div className="flex items-center gap-2.5 rounded-xl border border-white/[0.07] bg-black/30 px-3 py-2.5">
+                <span className="w-12 shrink-0 text-xs text-zinc-300">Shadow</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={8}
+                  step={0.5}
+                  value={style.shadow}
+                  onChange={(e) =>
+                    updateStyle((s) => ({ ...s, shadow: parseFloat(e.target.value) }))
+                  }
+                  className="mono-slider flex-1"
+                />
+                <span className="w-8 text-right font-mono text-xs text-white tabular-nums">
+                  {style.shadow}
+                </span>
+              </div>
+
+              {/* Background Box */}
+              <div className="space-y-2 rounded-xl border border-white/[0.07] bg-black/30 px-3 py-2.5">
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={style.backgroundBox}
+                    onChange={(e) =>
+                      updateStyle((s) => ({ ...s, backgroundBox: e.target.checked }))
+                    }
+                  />
+                  <span>Box</span>
+                </label>
+                {style.backgroundBox && (
+                  <div className="flex items-center gap-2.5">
                     <input
                       type="color"
-                      value={style.textColor}
+                      value={style.backgroundColor}
                       onChange={(e) =>
-                        updateStyle((s) => ({ ...s, textColor: e.target.value.toUpperCase() }))
+                        updateStyle((s) => ({
+                          ...s,
+                          backgroundColor: e.target.value.toUpperCase(),
+                        }))
                       }
-                      aria-label="Custom text color"
-                      className="h-5 w-6 cursor-pointer rounded border border-white/20 bg-transparent p-0"
+                      aria-label="Background box color"
+                      className="h-6 w-7 shrink-0 cursor-pointer rounded border border-white/20 bg-transparent p-0"
                     />
-                  </div>
-                </div>
-
-                {/* Outline Width */}
-                <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-black/30 px-2.5 py-1.5">
-                  <span className="text-[11px] text-zinc-300">Outline</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={10}
-                    step={0.5}
-                    value={style.outlineWidth}
-                    onChange={(e) =>
-                      updateStyle((s) => ({ ...s, outlineWidth: parseFloat(e.target.value) }))
-                    }
-                    className="mono-slider flex-1"
-                  />
-                  <span className="w-7 text-right font-mono text-[11px] text-white tabular-nums">
-                    {style.outlineWidth}
-                  </span>
-                </div>
-
-                {/* Shadow */}
-                <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-black/30 px-2.5 py-1.5">
-                  <span className="text-[11px] text-zinc-300">Shadow</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={8}
-                    step={0.5}
-                    value={style.shadow}
-                    onChange={(e) =>
-                      updateStyle((s) => ({ ...s, shadow: parseFloat(e.target.value) }))
-                    }
-                    className="mono-slider flex-1"
-                  />
-                  <span className="w-7 text-right font-mono text-[11px] text-white tabular-nums">
-                    {style.shadow}
-                  </span>
-                </div>
-
-                {/* Background Box */}
-                <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-black/30 px-2.5 py-1.5">
-                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-300">
                     <input
-                      type="checkbox"
-                      checked={style.backgroundBox}
+                      type="range"
+                      min={0.15}
+                      max={0.95}
+                      step={0.05}
+                      value={style.backgroundOpacity}
                       onChange={(e) =>
-                        updateStyle((s) => ({ ...s, backgroundBox: e.target.checked }))
+                        updateStyle((s) => ({
+                          ...s,
+                          backgroundOpacity: parseFloat(e.target.value),
+                        }))
                       }
-                      className="accent-cyan-400"
+                      className="mono-slider flex-1"
                     />
-                    <span>Box</span>
-                  </label>
-                  {style.backgroundBox && (
-                    <>
-                      <input
-                        type="color"
-                        value={style.backgroundColor}
-                        onChange={(e) =>
-                          updateStyle((s) => ({
-                            ...s,
-                            backgroundColor: e.target.value.toUpperCase(),
-                          }))
-                        }
-                        aria-label="Background box color"
-                        className="h-5 w-6 shrink-0 cursor-pointer rounded border border-white/20 bg-transparent p-0"
-                      />
-                      <input
-                        type="range"
-                        min={0.15}
-                        max={0.95}
-                        step={0.05}
-                        value={style.backgroundOpacity}
-                        onChange={(e) =>
-                          updateStyle((s) => ({
-                            ...s,
-                            backgroundOpacity: parseFloat(e.target.value),
-                          }))
-                        }
-                        className="mono-slider flex-1"
-                      />
-                      <span className="w-8 text-right font-mono text-[10px] text-zinc-200 tabular-nums">
-                        {Math.round(style.backgroundOpacity * 100)}%
-                      </span>
-                    </>
-                  )}
-                </div>
+                    <span className="w-9 text-right font-mono text-xs text-zinc-200 tabular-nums">
+                      {Math.round(style.backgroundOpacity * 100)}%
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
           </div>
         </div>
 
-        {/* Footer Actions */}
+        {/* Footer Actions: Cancel -> Reset to Auto -> Export Without Captions -> Export Clip with Captions */}
         <div className="flex flex-wrap items-center justify-end gap-3 border-t border-white/[0.08] px-6 py-3.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <button
@@ -1798,6 +1785,14 @@ export function CaptionPreviewModal({
               className="rounded-full border border-white/[0.12] bg-white/[0.05] px-4 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.1]"
             >
               Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleResetToAuto}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.05] px-4 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.12]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Reset to Auto</span>
             </button>
             <button
               type="button"
@@ -1817,7 +1812,7 @@ export function CaptionPreviewModal({
                   style
                 )
               }
-              className="inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-5 py-2 text-xs font-semibold text-white shadow-[0_0_24px_-6px_rgba(236,72,153,0.75)] transition-transform hover:scale-[1.02]"
+              className="inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-5 py-2 text-xs font-semibold transition-transform hover:scale-[1.02]"
             >
               <Clapperboard className="h-3.5 w-3.5" />
               <span>Export Clip with Captions</span>
@@ -1825,8 +1820,6 @@ export function CaptionPreviewModal({
           </div>
         </div>
       </div>
-    </div>
+    </section>
   );
-
-  return createPortal(modalNode, document.body);
 }

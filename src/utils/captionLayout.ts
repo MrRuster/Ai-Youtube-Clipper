@@ -91,6 +91,7 @@ function endsWithPhrasePunct(word: string): boolean {
     trimmed.endsWith("!") ||
     trimmed.endsWith("?") ||
     trimmed.endsWith("।") ||
+    trimmed.endsWith("॥") ||
     trimmed.endsWith("…") ||
     trimmed.endsWith(",")
   );
@@ -163,7 +164,14 @@ export function chunkTimedWordsToCues(
     chunk.push(w);
     const isLast = i + 1 >= timedWords.length;
     const nextGap = isLast ? 0 : Math.max(0, timedWords[i + 1].start - w.end);
+    // Keep a short final phrase together when an earlier two-word cut would orphan one word.
+    const following = timedWords[i + 1];
+    const lastPair = maxWords === 2 && chunk.length === 1 && following &&
+      timedWords[i + 2] && !endsWithPhrasePunct(following.text) &&
+      (i + 3 === timedWords.length || endsWithPhrasePunct(timedWords[i + 2].text)) &&
+      timedWords[i + 2].start - following.end < 0.25 && nextGap >= 0.2;
     const shouldFlush =
+      lastPair ||
       isLast ||
       chunk.length >= maxWords ||
       nextGap > 0.45 ||

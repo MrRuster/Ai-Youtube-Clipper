@@ -1,8 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "AI YouTube Clipper",
-  "version": "0.6.0",
-  "identifier": "com.aiyoutubecliper.app",
+  "productName": "ClipDive",
+  "mainBinaryName": "ClipDive",
+  "version": "0.7.0",
+  "identifier": "com.clipdive.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -12,13 +13,14 @@
   "app": {
     "windows": [
       {
-        "title": "AI YouTube Clipper",
+        "title": "ClipDive",
         "width": 1280,
         "height": 840,
         "minWidth": 960,
         "minHeight": 640,
         "maximized": true,
         "decorations": false,
+        "shadow": false,
         "transparent": true,
         "resizable": true,
         "center": true,
@@ -35,6 +37,7 @@
     "resources": [
       "../workers/*.py",
       "../workers/*.md",
+      "../workers/hinglish_dictionary.json",
       "../requirements.txt",
       "../THIRD_PARTY_NOTICES.txt",
       "../LICENSE",

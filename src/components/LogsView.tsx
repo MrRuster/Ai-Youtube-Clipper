@@ -10,14 +10,12 @@ import {
   ExternalLink,
   Image as ImageIcon,
   LayoutPanelLeft,
-  Moon,
+  ChevronDown,
   Palette,
   PanelTop,
   RefreshCw,
   ShieldAlert,
-  Sparkles,
   Terminal,
-  Trash2,
 } from "lucide-react";
 import { useTauriCommand } from "../hooks/useTauriCommand";
 import {
@@ -44,7 +42,6 @@ interface LogsViewProps {
   appUpdateError: string | null;
   onUpdateApp: () => void;
   onCopyDiagnostics: () => void;
-  onClear: () => void;
   onReprobe: () => void;
   onToast: (title: string, variant?: "info" | "success" | "warning" | "error", description?: string) => void;
 }
@@ -72,16 +69,10 @@ function dedupeEntries(list: LogEntry[]): LogEntry[] {
 
 function sourceTagStyle(source: string): string {
   switch (source) {
-    case "CMD":
-      return "text-fuchsia-300 border-fuchsia-400/30 bg-fuchsia-500/10";
     case "YT-DLP":
       return "text-amber-300 border-amber-400/30 bg-amber-500/10";
-    case "WHISPER":
-      return "text-cyan-300 border-cyan-400/30 bg-cyan-500/10";
-    case "FFMPEG":
-      return "text-indigo-300 border-indigo-400/30 bg-indigo-500/10";
     default:
-      return "text-emerald-300 border-emerald-400/30 bg-emerald-500/10";
+      return "studio-accent-text border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)]";
   }
 }
 
@@ -99,7 +90,6 @@ export function LogsView({
   appUpdateError,
   onUpdateApp,
   onCopyDiagnostics,
-  onClear,
   onReprobe,
   onToast,
 }: LogsViewProps) {
@@ -165,127 +155,33 @@ export function LogsView({
     <motion.div
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
-      className="mx-auto w-full max-w-6xl space-y-4 pb-8"
+      className="mx-auto w-full max-w-7xl space-y-5 pb-8"
     >
-      {/* Appearance & Preferences Card */}
-      <div className="space-y-4 rounded-3xl glass-panel p-5 shadow-glass">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-2xl border border-white/[0.1] bg-white/[0.05]">
-              <Palette className="h-4 w-4 text-cyan-300" />
+      {/* Unified Settings Card (larger, clearer rows; Update App on top) */}
+      <div className="space-y-5 rounded-3xl glass-panel p-7 shadow-glass">
+        {/* 1. Update App (Top Row) */}
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-4">
+              <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.1] bg-white/[0.05]">
+                <Download className="h-5 w-5 studio-accent-text" />
+              </div>
+              <h3 className="text-base font-semibold text-[#F5F5FA]">Update App</h3>
             </div>
-            <h3 className="text-sm font-semibold text-[#F5F5FA]">Appearance</h3>
-          </div>
 
-          <div className="inline-flex items-center gap-1 rounded-full border border-white/[0.1] bg-black/35 p-1">
-            <button
-              type="button"
-              onClick={() => onChangeTheme("vibe")}
-              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
-                theme === "vibe"
-                  ? "studio-accent-pill text-white"
-                  : "text-zinc-300 hover:text-[#F5F5FA]"
-              }`}
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>Vibe Mode</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onChangeTheme("dark")}
-              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
-                theme === "dark"
-                  ? "bg-white text-[#09090B]"
-                  : "text-zinc-300 hover:text-[#F5F5FA]"
-              }`}
-            >
-              <Moon className="h-3.5 w-3.5" />
-              <span>Dark Mode</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.07] pt-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-2xl border border-white/[0.1] bg-white/[0.05]">
-              <PanelTop className="h-4 w-4 text-cyan-300" />
-            </div>
-            <h3 className="text-sm font-semibold text-[#F5F5FA]">Navigation Layout</h3>
-          </div>
-
-          <div className="inline-flex items-center gap-1 rounded-full border border-white/[0.1] bg-black/35 p-1">
-            <button
-              type="button"
-              onClick={() => onChangeNavLayout("top")}
-              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
-                navLayout === "top"
-                  ? "studio-accent-pill text-white"
-                  : "text-zinc-300 hover:text-[#F5F5FA]"
-              }`}
-            >
-              <PanelTop className="h-3.5 w-3.5" />
-              <span>Top Bar</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onChangeNavLayout("left")}
-              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
-                navLayout === "left"
-                  ? "bg-white text-[#09090B]"
-                  : "text-zinc-300 hover:text-[#F5F5FA]"
-              }`}
-            >
-              <LayoutPanelLeft className="h-3.5 w-3.5" />
-              <span>Left Corner List</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.07] pt-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-2xl border border-white/[0.1] bg-white/[0.05]">
-              <ImageIcon className="h-4 w-4 text-cyan-300" />
-            </div>
-            <h3 className="text-sm font-semibold text-[#F5F5FA]">Load Video Thumbnails</h3>
-          </div>
-
-          <button
-            type="button"
-            role="switch"
-            aria-checked={loadThumbnails}
-            onClick={() => onChangeLoadThumbnails(!loadThumbnails)}
-            className={`inline-flex items-center gap-2 rounded-full border px-4 py-1.5 text-xs font-semibold transition-colors ${
-              loadThumbnails
-                ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
-                : "border-white/[0.12] bg-white/[0.05] text-zinc-300 hover:bg-white/[0.1]"
-            }`}
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                loadThumbnails ? "bg-emerald-400" : "bg-zinc-500"
-              }`}
-            />
-            <span>{loadThumbnails ? "ON" : "OFF"}</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Action Bar */}
-      <div className="space-y-3 rounded-3xl glass-panel p-5 shadow-glass">
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          {(() => {
+            {(() => {
               const hasRealError =
                 Boolean(appUpdateError) ||
                 Boolean(appUpdateReport?.summary.toLowerCase().includes("failed"));
               const hasUpdate = Boolean(appUpdateReport?.app_update_available);
               const isCheckedClean = Boolean(appUpdateReport) && !hasUpdate && !hasRealError;
               const btnTone = hasRealError
-                ? "border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                ? "border border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
                 : hasUpdate
-                  ? "border-amber-400/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                  ? "border border-amber-400/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
                   : isCheckedClean
-                    ? "border-emerald-400/35 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
-                    : "border-white/[0.12] bg-white/[0.05] text-[#F5F5FA] hover:bg-white/[0.1]";
+                    ? "border border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] studio-accent-text hover:opacity-90"
+                    : "border border-white/[0.12] bg-white/[0.06] text-[#F5F5FA] hover:border-white/25 hover:bg-white/[0.12]";
 
               return (
                 <button
@@ -293,90 +189,191 @@ export function LogsView({
                   onClick={onUpdateApp}
                   disabled={updatingApp}
                   title="Update yt-dlp and check GitHub Releases for app updates"
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${btnTone}`}
+                  className={`inline-flex h-11 items-center gap-2 rounded-full px-5 text-sm font-semibold transition-all disabled:opacity-50 ${btnTone}`}
                 >
                   {updatingApp ? (
-                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    <RefreshCw className="h-4 w-4 animate-spin studio-accent-text" />
                   ) : (
-                    <Download className="h-3.5 w-3.5" />
+                    <Download className={`h-4 w-4 ${hasRealError || hasUpdate ? "" : "studio-accent-text"}`} />
                   )}
                   <span>{updatingApp ? "Checking Updates..." : "Update App"}</span>
                 </button>
               );
             })()}
+          </div>
 
-            <button
-              type="button"
-              onClick={handleVerifyEngine}
-              disabled={actionLoading}
-              className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3.5 py-1.5 text-xs font-medium text-cyan-200 transition-colors hover:bg-cyan-400/20 disabled:opacity-50"
+          {(appUpdateReport || appUpdateError) && (
+            <div
+              className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-2.5 text-xs ${
+                appUpdateError || appUpdateReport?.summary.toLowerCase().includes("failed")
+                  ? "border-rose-500/35 bg-rose-500/10 text-rose-200"
+                  : appUpdateReport?.app_update_available
+                    ? "border-amber-400/35 bg-amber-500/10 text-amber-100"
+                    : "border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] studio-accent-text"
+              }`}
             >
-              {actionLoading ? (
-                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Activity className="h-3.5 w-3.5" />
+              <div className="flex flex-wrap items-center gap-2">
+                {appUpdateReport && (
+                  <span className="rounded-full border border-white/[0.12] bg-black/30 px-2 py-0.5 font-mono text-[10px] text-zinc-200">
+                    v{appUpdateReport.app_current_version}
+                  </span>
+                )}
+                <span>{appUpdateError ?? appUpdateReport?.summary}</span>
+              </div>
+              {appUpdateReport?.app_update_available && appUpdateReport.release_url && (
+                <button
+                  type="button"
+                  onClick={() => void openUrl(appUpdateReport.release_url!)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/40 bg-amber-500/20 px-3 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>Download Release</span>
+                </button>
               )}
-              <span>Verify Engine</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onCopyDiagnostics}
-              className="inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-4 py-1.5 text-xs font-semibold text-white transition-transform hover:scale-[1.02]"
-            >
-              <Copy className="h-3.5 w-3.5" />
-              <span>Copy Diagnostics</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onClear}
-              className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.05] px-3.5 py-1.5 text-xs font-medium text-[#F5F5FA] transition-colors hover:bg-white/[0.1]"
-            >
-              <Trash2 className="h-3.5 w-3.5 text-rose-400" />
-              <span>Clear</span>
-            </button>
+            </div>
+          )}
         </div>
 
-        {(appUpdateReport || appUpdateError) && (
-          <div
-            className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-2.5 text-xs ${
-              appUpdateError || appUpdateReport?.summary.toLowerCase().includes("failed")
-                ? "border-rose-500/35 bg-rose-500/10 text-rose-200"
-                : appUpdateReport?.app_update_available
-                  ? "border-amber-400/35 bg-amber-500/10 text-amber-100"
-                  : "border-emerald-400/30 bg-emerald-500/10 text-emerald-100"
+        {/* 2. Appearance */}
+        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.07] pt-5">
+          <div className="flex items-center gap-4">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.1] bg-white/[0.05]">
+              <Palette className="h-5 w-5 studio-accent-text" />
+            </div>
+            <h3 className="text-base font-semibold text-[#F5F5FA]">Appearance</h3>
+          </div>
+
+          <div className="relative">
+            <select
+              aria-label="Theme"
+              value={theme}
+              onChange={(event) => onChangeTheme(event.currentTarget.value as AppTheme)}
+              className="h-11 min-w-48 cursor-pointer appearance-none rounded-full bg-white/[0.08] pl-5 pr-11 text-sm font-semibold text-zinc-100 hover:bg-white/[0.12] focus-visible:outline focus-visible:outline-2 focus-visible:outline-white/60"
+            >
+              <option className="bg-zinc-900" value="lime">Lime</option>
+              <option className="bg-zinc-900" value="dark">Dark Mode</option>
+            </select>
+            <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-4 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
+          </div>
+        </div>
+
+        {/* 3. Navigation Layout */}
+        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.07] pt-5">
+          <div className="flex items-center gap-4">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.1] bg-white/[0.05]">
+              <PanelTop className="h-5 w-5 studio-accent-text" />
+            </div>
+            <h3 className="text-base font-semibold text-[#F5F5FA]">Navigation Layout</h3>
+          </div>
+
+          <div className="inline-flex items-center gap-1 rounded-full border border-white/[0.1] bg-black/35 p-1">
+            <button
+              type="button"
+              onClick={() => onChangeNavLayout("top")}
+              className={`inline-flex h-10 items-center gap-2 rounded-full px-5 text-sm font-semibold transition-all ${
+                navLayout === "top"
+                  ? "studio-accent-pill"
+                  : "text-zinc-300 hover:text-[#F5F5FA]"
+              }`}
+            >
+              <PanelTop className="h-4 w-4" />
+              <span>Top Bar</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeNavLayout("left")}
+              className={`inline-flex h-10 items-center gap-2 rounded-full px-5 text-sm font-semibold transition-all ${
+                navLayout === "left"
+                  ? "studio-accent-pill"
+                  : "text-zinc-300 hover:text-[#F5F5FA]"
+              }`}
+            >
+              <LayoutPanelLeft className="h-4 w-4" />
+              <span>Left Corner List</span>
+            </button>
+          </div>
+        </div>
+
+        {/* 4. Load Video Thumbnails */}
+        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.07] pt-5">
+          <div className="flex items-center gap-4">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.1] bg-white/[0.05]">
+              <ImageIcon className="h-5 w-5 studio-accent-text" />
+            </div>
+            <h3 className="text-base font-semibold text-[#F5F5FA]">Load Video Thumbnails</h3>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={loadThumbnails}
+            onClick={() => onChangeLoadThumbnails(!loadThumbnails)}
+            className={`inline-flex h-11 items-center gap-2 rounded-full px-5 text-sm font-semibold transition-all ${
+              loadThumbnails
+                ? "studio-accent-pill hover:brightness-110"
+                : "border border-white/[0.12] bg-white/[0.05] text-zinc-300 hover:bg-white/[0.1]"
             }`}
           >
-            <div className="flex flex-wrap items-center gap-2">
-              {appUpdateReport && (
-                <span className="rounded-full border border-white/[0.12] bg-black/30 px-2 py-0.5 font-mono text-[10px] text-zinc-200">
-                  v{appUpdateReport.app_current_version}
-                </span>
-              )}
-              <span>{appUpdateError ?? appUpdateReport?.summary}</span>
+            <span
+              className={`h-2.5 w-2.5 rounded-full ${
+                loadThumbnails ? "bg-[var(--studio-accent-ink)]" : "bg-zinc-500"
+              }`}
+            />
+            <span>{loadThumbnails ? "ON" : "OFF"}</span>
+          </button>
+        </div>
+
+        {/* 5. Verify Engine */}
+        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.07] pt-5">
+          <div className="flex items-center gap-4">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.1] bg-white/[0.05]">
+              <Activity className="h-5 w-5 studio-accent-text" />
             </div>
-            {appUpdateReport?.app_update_available && appUpdateReport.release_url && (
-              <button
-                type="button"
-                onClick={() => void openUrl(appUpdateReport.release_url!)}
-                className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/40 bg-amber-500/20 px-3 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
-              >
-                <ExternalLink className="h-3 w-3" />
-                <span>Download Release</span>
-              </button>
-            )}
+            <h3 className="text-base font-semibold text-[#F5F5FA]">Verify Engine</h3>
           </div>
-        )}
+
+          <button
+            type="button"
+            onClick={handleVerifyEngine}
+            disabled={actionLoading}
+            className="inline-flex h-11 items-center gap-2 rounded-full border border-white/[0.12] bg-white/[0.06] px-5 text-sm font-semibold text-[#F5F5FA] transition-colors hover:border-white/25 hover:bg-white/[0.12] disabled:opacity-50"
+          >
+            {actionLoading ? (
+              <RefreshCw className="h-4 w-4 animate-spin studio-accent-text" />
+            ) : (
+              <Activity className="h-4 w-4 studio-accent-text" />
+            )}
+            <span>Verify Engine</span>
+          </button>
+        </div>
+
+        {/* 6. Copy Diagnostics */}
+        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.07] pt-5">
+          <div className="flex items-center gap-4">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.1] bg-white/[0.05]">
+              <Copy className="h-5 w-5 studio-accent-text" />
+            </div>
+            <h3 className="text-base font-semibold text-[#F5F5FA]">Copy Diagnostics</h3>
+          </div>
+
+          <button
+            type="button"
+            onClick={onCopyDiagnostics}
+            className="inline-flex h-11 items-center gap-2 rounded-full studio-accent-pill px-5 text-sm font-semibold transition-transform hover:scale-[1.02]"
+          >
+            <Copy className="h-4 w-4" />
+            <span>Copy Diagnostics</span>
+          </button>
+        </div>
       </div>
 
       {/* 2-Column Split Layout: Activity (Live CMD Feed) | Detected Problems & Issues */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         {/* Left Panel: Live CMD-Style Activity Feed */}
-        <div className="flex flex-col rounded-3xl glass-panel p-5 shadow-glass">
+        <div className="flex flex-col rounded-3xl glass-panel p-6 shadow-glass">
           <div className="mb-3 flex items-center justify-between border-b border-white/[0.07] pb-3">
             <div className="flex items-center gap-2">
-              <Terminal className="h-4 w-4 text-cyan-300" />
+              <Terminal className="h-4 w-4 studio-accent-text" />
               <h3 className="text-sm font-semibold text-[#F5F5FA]">Activity</h3>
             </div>
             <div className="flex items-center gap-2">
@@ -384,7 +381,7 @@ export function LogsView({
                 <button
                   type="button"
                   onClick={handleResumeAutoScroll}
-                  className="inline-flex items-center gap-1 rounded-full border border-cyan-400/35 bg-cyan-400/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200 hover:bg-cyan-400/25"
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] px-2.5 py-0.5 font-mono text-[10px] font-semibold studio-accent-text hover:opacity-90"
                 >
                   <ArrowDown className="h-3 w-3" />
                   <span>Resume Auto-Scroll</span>
@@ -400,7 +397,7 @@ export function LogsView({
           <div
             ref={terminalRef}
             onScroll={handleTerminalScroll}
-            className="flex-1 min-h-[340px] max-h-[460px] overflow-y-auto rounded-2xl border border-white/[0.08] bg-[#06060A] p-3 font-mono text-[11px] leading-relaxed"
+            className="flex-1 min-h-[380px] max-h-[500px] overflow-y-auto rounded-2xl border border-white/[0.08] bg-[#06060A] p-3.5 font-mono text-[11px] leading-relaxed"
           >
             {dedupedCmdLogs.length === 0 ? (
               <div className="py-16 text-center text-zinc-400">
@@ -444,11 +441,11 @@ export function LogsView({
         </div>
 
         {/* Right Panel: Detected Problems & Issues */}
-        <div className="flex flex-col rounded-3xl glass-panel p-5 shadow-glass">
+        <div className="flex flex-col rounded-3xl glass-panel p-6 shadow-glass">
           <div className="mb-3 flex items-center justify-between border-b border-white/[0.07] pb-3">
             <div className="flex items-center gap-2">
               <ShieldAlert
-                className={`h-4 w-4 ${problemEntries.length > 0 ? "text-rose-400" : "text-emerald-400"}`}
+                className={`h-4 w-4 ${problemEntries.length > 0 ? "text-rose-400" : "studio-accent-text"}`}
               />
               <h3 className="text-sm font-semibold text-[#F5F5FA]">Detected Problems &amp; Issues</h3>
             </div>
@@ -457,14 +454,11 @@ export function LogsView({
             </span>
           </div>
 
-          <div className="flex-1 space-y-2 max-h-[540px] overflow-y-auto pr-1">
+          <div className="flex flex-1 min-h-[380px] max-h-[500px] flex-col space-y-2 overflow-y-auto pr-1">
             {problemEntries.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-16 text-center">
-                <AlertTriangle className="h-7 w-7 text-emerald-400/80" />
-                <p className="mt-2.5 text-xs font-medium text-[#F5F5FA]">No Problems Detected</p>
-                <p className="mt-1 max-w-xs text-xs text-zinc-300">
-                  CUDA fallbacks, warnings, yt-dlp/FFmpeg failures, playback errors, React ErrorBoundary catches, and Rust panics appear here.
-                </p>
+              <div className="flex flex-1 flex-col items-center justify-center text-center">
+                <AlertTriangle className="h-8 w-8 studio-accent-text" />
+                <p className="mt-3 text-sm font-semibold text-[#F5F5FA]">No Problems Detected</p>
               </div>
             ) : (
               problemEntries.map((entry, idx) => {

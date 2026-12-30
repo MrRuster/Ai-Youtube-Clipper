@@ -8,9 +8,11 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  Clock,
   Copy,
   Loader2,
   Save,
+  Subtitles,
 } from "lucide-react";
 
 import { LeftCornerNav, TopNav } from "./components/TopNav";
@@ -34,6 +36,8 @@ import {
   buildYouTubeTimestampUrl,
   combineAspectWithCam,
   convertSegmentsToHinglish,
+  formatHumanDuration,
+  formatSeconds,
   formatTranscriptLineText,
   getBaseAspectRatio,
   normalizeLanguageMode,
@@ -72,12 +76,12 @@ import {
   type WhisperModelId,
 } from "./types";
 
-const THEME_STORAGE_KEY = "ai_youtube_cliper_theme_v1";
-const NAV_LAYOUT_STORAGE_KEY = "ai_youtube_cliper_nav_layout_v1";
-const LOAD_THUMBNAILS_STORAGE_KEY = "ai_youtube_cliper_load_thumbnails_v1";
-const DEFAULT_ASPECT_RATIO_STORAGE_KEY = "yttcliper.defaultAspectRatio.v1";
-const DEFAULT_INCLUDE_CAM_STORAGE_KEY = "yttcliper.defaultIncludeCam.v1";
-const DEFAULT_BURN_CAPTIONS_STORAGE_KEY = "yttcliper.defaultBurnCaptions.v1";
+const THEME_STORAGE_KEY = "clipdive_theme_v1";
+const NAV_LAYOUT_STORAGE_KEY = "clipdive_nav_layout_v1";
+const LOAD_THUMBNAILS_STORAGE_KEY = "clipdive_load_thumbnails_v1";
+const DEFAULT_ASPECT_RATIO_STORAGE_KEY = "clipdive.defaultAspectRatio.v1";
+const DEFAULT_INCLUDE_CAM_STORAGE_KEY = "clipdive.defaultIncludeCam.v1";
+const DEFAULT_BURN_CAPTIONS_STORAGE_KEY = "clipdive.defaultBurnCaptions.v1";
 const VALID_ASPECT_RATIOS: ClipAspectRatio[] = [
   "16:9",
   "9:16",
@@ -122,9 +126,9 @@ function loadSavedDefaultBurnCaptions(): boolean {
 function loadSavedTheme(): AppTheme {
   try {
     const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return raw === "dark" ? "dark" : "vibe";
+    return raw === "dark" ? "dark" : "lime";
   } catch {
-    return "vibe";
+    return "lime";
   }
 }
 
@@ -237,6 +241,7 @@ export function App() {
   const [camModalError, setCamModalError] = useState<string | null>(null);
   const [camModalFrame, setCamModalFrame] = useState<ClipFramePreview | null>(null);
   const [captionModalPending, setCaptionModalPending] = useState<CaptionModalPending | null>(null);
+  const [studioOrigin, setStudioOrigin] = useState<"clips" | "custom" | "studio">("studio");
   const [findingMoreClips, setFindingMoreClips] = useState(false);
   const [relookingClips, setRelookingClips] = useState(false);
   const [relookProgress, setRelookProgress] = useState(0);
@@ -266,6 +271,10 @@ export function App() {
   // Persistent Library & Thumbnails
   const [libraryOverview, setLibraryOverview] = useState<LibraryOverview | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  useEffect(() => {
+    setCaptionModalPending(null);
+    setCamModalPending(null);
+  }, [activeSessionId]);
   const activeSessionIdRef = useRef<string | null>(null);
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
@@ -500,7 +509,7 @@ export function App() {
     if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
       void invoke<AppSettings>("get_app_settings")
         .then((saved) => {
-          const nextTheme: AppTheme = saved.theme === "dark" ? "dark" : "vibe";
+          const nextTheme: AppTheme = saved.theme === "dark" ? "dark" : "lime";
           const nextLayout: NavLayout = saved.nav_layout === "left" ? "left" : "top";
           const nextThumbs =
             typeof saved.load_thumbnails === "boolean" ? saved.load_thumbnails : true;
@@ -661,7 +670,7 @@ export function App() {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
 
-    void listen<PipelineEventPayload>("yttcliper://pipeline", (event) => {
+    void listen<PipelineEventPayload>("clipdive://pipeline", (event) => {
       const p = event.payload;
       if (p.run_id !== activeRunIdRef.current) return;
 
@@ -770,6 +779,9 @@ export function App() {
           break;
         }
         case "clips_ready": {
+          if (p.selection_error) {
+            pushToast("Highlight scan incomplete", "warning", p.selection_error + " Use AI Relook to retry.");
+          }
           setClips(p.clips);
           break;
         }
@@ -845,7 +857,7 @@ export function App() {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
 
-    void listen<ThumbnailReadyPayload>("yttcliper://thumbnail", (event) => {
+    void listen<ThumbnailReadyPayload>("clipdive://thumbnail", (event) => {
       const payload = event.payload;
       if (!payload?.thumbnail_url) return;
       if (activeSessionIdRef.current === payload.session_id) {
@@ -993,7 +1005,7 @@ export function App() {
       });
     };
 
-    void listen<DownloadProgressPayload>("yttcliper://download", (event) => {
+    void listen<DownloadProgressPayload>("clipdive://download", (event) => {
       const payload = event.payload;
 
       const existingTimer = timers[payload.id];
@@ -1579,7 +1591,7 @@ export function App() {
       setPipelineError(msg);
       pushToast("Failed to Start", "error", msg);
     }
-  }, [localMedia, urlInput, selectedModel, selectedLanguage, safeStopAudio, pushToast, refreshLogs, refreshLibrary, ensureSessionThumbnail, hydrateCustomClipsFromSession]);
+  }, [localMedia, urlInput, selectedModel, selectedLanguage, ignoreOtherLanguage, safeStopAudio, pushToast, refreshLogs, refreshLibrary, ensureSessionThumbnail, hydrateCustomClipsFromSession]);
 
   const handleStopTranscription = useCallback(async () => {
     try {
@@ -1671,7 +1683,7 @@ export function App() {
       setPipelineError(msg);
       pushToast("Reprocess Failed", "error", msg);
     }
-  }, [isProcessing, selectedModel, selectedLanguage, safePauseAudio, pushToast, refreshLogs]);
+  }, [isProcessing, selectedModel, selectedLanguage, ignoreOtherLanguage, safePauseAudio, pushToast, refreshLogs]);
 
   const handleLoadLibrarySession = useCallback(
     async (id: string) => {
@@ -1725,7 +1737,7 @@ export function App() {
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
-    void listen<{ progress: number; message: string }>("yttcliper://evaluator", (event) => {
+    void listen<{ progress: number; message: string }>("clipdive://evaluator", (event) => {
       setRelookProgress(event.payload.progress);
       setRelookStatus(event.payload.message);
     }).then((fn) => {
@@ -2320,6 +2332,18 @@ export function App() {
     [pushToast, refreshLogs, reportErrorToBackend]
   );
 
+  const openStudio = useCallback((pending: CaptionModalPending) => {
+    safePauseAudio();
+    setStudioOrigin(activeView === "custom" || activeView === "clips" ? activeView : "studio");
+    setCaptionModalPending(pending);
+    setActiveView("studio");
+  }, [activeView, safePauseAudio]);
+
+  const closeStudio = useCallback(() => {
+    setCaptionModalPending(null);
+    setActiveView(studioOrigin);
+  }, [studioOrigin]);
+
   const handleExportClip = useCallback(
     async (
       clip: ClipCandidate,
@@ -2357,8 +2381,7 @@ export function App() {
       }
 
       if (burnCaptions) {
-        safePauseAudio();
-        setCaptionModalPending({
+        openStudio({
           clip,
           startSec,
           endSec,
@@ -2379,8 +2402,19 @@ export function App() {
         false
       );
     },
-    [safePauseAudio, startClipExport]
+    [openStudio, startClipExport]
   );
+
+  const editInStudio = (clip: ClipCandidate, edits: Record<string, ClipTrimEdit>) => {
+    const edit = edits[clip.id] ?? {
+      startDelta: 0,
+      endDelta: 0,
+      aspectRatio: combineAspectWithCam(defaultAspectRatio, defaultIncludeCam),
+    };
+    const { startSec, endSec } = computeTrimmedBounds(clip, edit, totalAudioSec);
+    void handleExportClip(clip, startSec, endSec, edit.aspectRatio,
+      edit.webcamPosition ?? "bottom_left", edit.webcamCrop, true);
+  };
 
   const handleConfirmWebcamCrop = useCallback(
     (crop: WebcamCropRect) => {
@@ -2404,8 +2438,7 @@ export function App() {
       );
 
       if (pending.burnCaptions) {
-        safePauseAudio();
-        setCaptionModalPending({
+        openStudio({
           clip: pending.clip,
           startSec: pending.startSec,
           endSec: pending.endSec,
@@ -2427,7 +2460,7 @@ export function App() {
         false
       );
     },
-    [camModalPending, camModalFrame, safePauseAudio, startClipExport]
+    [camModalPending, camModalFrame, openStudio, startClipExport]
   );
 
   const handleCopyDiagnostics = async () => {
@@ -2436,18 +2469,6 @@ export function App() {
       await copyText(txt, "Copied full diagnostics to clipboard!");
     } catch {
       pushToast("Failed to export diagnostics", "error");
-    }
-  };
-
-  const handleClearLogs = async () => {
-    try {
-      await invoke("clear_logs");
-      pendingCmdLogsRef.current = [];
-      setCmdLogs([]);
-      await refreshLogs();
-      pushToast("Logs cleared", "info");
-    } catch {
-      // ignore
     }
   };
 
@@ -2484,7 +2505,7 @@ export function App() {
         target?.tagName === "TEXTAREA" ||
         target?.isContentEditable;
 
-      if (isTyping || captionModalPending !== null || camModalPending !== null) return;
+      if (isTyping || activeView === "studio" || camModalPending !== null) return;
 
       if (e.code === "Space" && audioStreamUrl) {
         e.preventDefault();
@@ -2494,13 +2515,13 @@ export function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [audioStreamUrl, handleToggleSpacebarPlay, captionModalPending, camModalPending]);
+  }, [audioStreamUrl, handleToggleSpacebarPlay, activeView, camModalPending]);
 
   const showTelemetry = isProcessing || completedElapsedSecs !== null || pipelineError !== null;
   const mediaDisplayTitle = videoTitle || localMedia?.file_name || "";
 
   return (
-    <div className="relative flex h-screen w-screen flex-col overflow-hidden rounded-2xl border border-white/[0.06] bg-[#07070B] text-[#F5F5FA]">
+    <div className="app-window relative flex h-screen w-screen flex-col overflow-hidden bg-[#07070B] text-[#F5F5FA]">
       {/* Singleton HTML5 Audio Element fed by Rust local HTTP byte-range server */}
       <audio
         ref={audioRef}
@@ -2629,18 +2650,29 @@ export function App() {
               navLayout === "left" ? "pl-[256px] pr-6 min-[1280px]:px-6" : "px-6"
             }`}
           >
-            {/* Minimal Start Hero Headline */}
+            {/* Centered Start Brand Hero */}
             <motion.div
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.3 }}
-              className="mb-7 text-center"
+              className="mb-5 text-center"
             >
-              <h1 className="text-3xl sm:text-4xl font-bold tracking-tight studio-gradient-text">
+              <div className="flex items-center justify-center gap-4">
+                <img
+                  src="/logo.png"
+                  alt="ClipDive"
+                  draggable={false}
+                  className="h-14 w-14 sm:h-16 sm:w-16 shrink-0 rounded-2xl shadow-[0_0_24px_-6px_rgba(0,184,105,0.65)]"
+                />
+                <h1
+                  className="text-5xl sm:text-6xl font-bold tracking-tight text-[#F5F5FA]"
+                  style={{ fontFamily: '"Inter", system-ui, -apple-system, sans-serif' }}
+                >
+                  ClipDive
+                </h1>
+              </div>
+              <p className="mt-6 text-xl sm:text-2xl font-bold tracking-tight studio-gradient-text">
                 Find your best clips, flawlessly.
-              </h1>
-              <p className="mt-2 text-xs sm:text-sm text-zinc-300">
-                Drop any audio or video file, or paste a YouTube link to find your favorite clips.
               </p>
             </motion.div>
 
@@ -2700,28 +2732,48 @@ export function App() {
 
                   {(isProcessing || completedElapsedSecs !== null) && (
                     <div className="rounded-3xl glass-panel p-5 shadow-glass">
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="flex items-start gap-2.5 min-w-0">
-                          {isProcessing ? (
-                            <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-cyan-300" />
-                          ) : (
-                            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <span className="block truncate text-xs font-semibold text-[#F5F5FA]">
-                              {isProcessing
-                                ? videoTitle || "Processing Media..."
-                                : "Transcription Complete"}
-                            </span>
-                            {!isProcessing && mediaDisplayTitle && (
-                              <span className="mt-0.5 block truncate text-xs font-medium text-zinc-300">
-                                {mediaDisplayTitle}
-                              </span>
+                      <div className="flex items-center justify-between gap-4">
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          {!isProcessing && loadThumbnails && (sessionThumbnailUrl || thumbnailLoading) ? (
+                            sessionThumbnailUrl ? (
+                              <img
+                                src={sessionThumbnailUrl}
+                                alt={mediaDisplayTitle || "Video thumbnail"}
+                                loading="lazy"
+                                className="h-14 w-24 shrink-0 rounded-xl border border-white/10 object-cover shadow-sm"
+                              />
+                            ) : (
+                              <div
+                                aria-hidden
+                                className="h-14 w-24 shrink-0 animate-pulse rounded-xl border border-white/10 bg-white/[0.06]"
+                              />
+                            )
+                          ) : null}
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            {isProcessing ? (
+                              <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin studio-accent-text" />
+                            ) : (
+                              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 studio-accent-text" />
                             )}
+                            <div className="min-w-0 flex-1">
+                              <span className="block truncate text-xs font-semibold text-[#F5F5FA]">
+                                {isProcessing
+                                  ? videoTitle || "Processing Media..."
+                                  : "Transcription Complete"}
+                              </span>
+                              {!isProcessing && mediaDisplayTitle && (
+                                <span
+                                  className="mt-0.5 block truncate text-sm font-semibold text-[#F5F5FA]"
+                                  title={mediaDisplayTitle}
+                                >
+                                  {mediaDisplayTitle}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         </div>
 
-                        {isProcessing && (
+                        {isProcessing ? (
                           <div className="flex items-center gap-2 shrink-0">
                             <span className="rounded-full border border-white/[0.1] bg-white/[0.05] px-2.5 py-0.5 font-mono text-[10px] font-medium text-zinc-200">
                               {phaseLabel}
@@ -2735,6 +2787,13 @@ export function App() {
                               {Math.min(100, Math.max(0, progressPct)).toFixed(1)}%
                             </span>
                           </div>
+                        ) : (
+                          completedElapsedSecs !== null && (
+                            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-white/[0.08] bg-black/30 px-2.5 py-1 text-[11px] font-medium tabular-nums text-zinc-300">
+                              <Clock className="h-3.5 w-3.5 studio-accent-text" />
+                              <span>Processed in {formatHumanDuration(completedElapsedSecs)}</span>
+                            </span>
+                          )
                         )}
                       </div>
 
@@ -2798,10 +2857,28 @@ export function App() {
 
                       {!isProcessing && segments.length > 0 && (
                         <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/[0.07] pt-3.5">
+                          {clips.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setActiveView("clips")}
+                              className="inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-4 py-1.5 text-xs font-semibold transition-transform hover:scale-[1.02]"
+                            >
+                              <span>View Clips ({clips.length})</span>
+                              <ArrowRight className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setActiveView("transcript")}
+                            className="inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-4 py-1.5 text-xs font-semibold transition-transform hover:scale-[1.02]"
+                          >
+                            <span>View Transcript</span>
+                            <ArrowRight className="h-3.5 w-3.5" />
+                          </button>
                           <button
                             type="button"
                             onClick={handleCopyFullTranscript}
-                            className="inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-4 py-1.5 text-xs font-semibold text-white transition-transform hover:scale-[1.02]"
+                            className="inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-4 py-1.5 text-xs font-semibold transition-transform hover:scale-[1.02]"
                           >
                             <Copy className="h-3.5 w-3.5" />
                             <span>Copy Transcript</span>
@@ -2809,29 +2886,11 @@ export function App() {
                           <button
                             type="button"
                             onClick={() => void handleSaveTxt()}
-                            className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.05] px-3.5 py-1.5 text-xs font-medium text-[#F5F5FA] hover:bg-white/[0.1]"
+                            className="inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-4 py-1.5 text-xs font-semibold transition-transform hover:scale-[1.02]"
                           >
-                            <Save className="h-3.5 w-3.5 text-pink-300" />
+                            <Save className="h-3.5 w-3.5" />
                             <span>Export .txt</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setActiveView("transcript")}
-                            className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3.5 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-400/20"
-                          >
-                            <span>View Transcript</span>
-                            <ArrowRight className="h-3.5 w-3.5" />
-                          </button>
-                          {clips.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => setActiveView("clips")}
-                              className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/30 bg-indigo-500/15 px-3.5 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25"
-                            >
-                              <span>View Clips ({clips.length})</span>
-                              <ArrowRight className="h-3.5 w-3.5" />
-                            </button>
-                          )}
                         </div>
                       )}
                     </div>
@@ -2845,6 +2904,7 @@ export function App() {
         {activeView === "transcript" && (
           <TranscriptView
             segments={displaySegments}
+            totalDuration={totalAudioSec}
             visiblePeaks={visiblePeaks}
             detectedLanguage={transcriptLanguage ?? detectedLanguage}
             navLayout={navLayout}
@@ -2861,12 +2921,13 @@ export function App() {
             onSaveTxt={() => void handleSaveTxt()}
             onSaveSrt={() => void handleSaveSrt()}
             onSeekAudio={(sec) => void safeSeekAndPlay(sec, null, null)}
-            onGoToStudio={() => setActiveView("input")}
+            onGoToStart={() => setActiveView("input")}
           />
         )}
 
-        {activeView === "clips" && (
+        {(activeView === "clips" || (activeView === "studio" && captionModalPending && studioOrigin === "clips")) && (
           <motion.div
+            style={{ display: activeView === "clips" ? undefined : "none" }}
             initial={{ opacity: 0, y: 10 }}
             animate={{ opacity: 1, y: 0 }}
             className="flex min-h-full w-full flex-1 flex-col pb-8"
@@ -2941,7 +3002,8 @@ export function App() {
           />
         )}
 
-        {activeView === "custom" && (
+        {(activeView === "custom" || (activeView === "studio" && captionModalPending && studioOrigin === "custom")) && (
+          <div className={activeView === "custom" ? "flex min-h-full flex-1 flex-col" : "hidden"}>
           <CustomClipsView
             activeSessionId={activeSessionId}
             navLayout={navLayout}
@@ -2985,6 +3047,83 @@ export function App() {
             }
             onToast={(title, variant, desc) => pushToast(title, variant, desc)}
           />
+          </div>
+        )}
+
+        {activeView === "studio" && !captionModalPending && (
+          clips.length + customClips.length === 0 ? (
+            <section
+              className={`flex flex-1 min-h-[calc(100vh-6rem)] w-full items-center justify-center ${
+                navLayout === "left" ? "pl-[256px] pr-8 min-[1280px]:px-6" : "px-6"
+              }`}
+            >
+              <div className="mx-auto flex w-full max-w-xl flex-col items-center rounded-3xl glass-panel px-8 py-14 text-center shadow-glass">
+                <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.1] bg-white/[0.05]">
+                  <Subtitles className="h-6 w-6 studio-accent-text" />
+                </div>
+                <h2 className="mt-4 text-xl font-semibold text-[#F5F5FA]">Studio</h2>
+                <p className="mt-2 max-w-md text-sm leading-relaxed text-zinc-300">
+                  Choose a clip to edit its captions.
+                </p>
+                <button
+                  type="button"
+                  className="mt-6 inline-flex h-11 items-center gap-2 rounded-full studio-accent-pill px-6 text-sm font-semibold transition-transform hover:scale-[1.02]"
+                  onClick={() => setActiveView(audioStreamUrl ? "custom" : "input")}
+                >
+                  <span>{audioStreamUrl ? "Add a custom clip" : "Go to Start"}</span>
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
+            </section>
+          ) : (
+            <section className={navLayout === "left" ? "pl-[256px] pr-8" : "px-6"}>
+              <div className="clip-width mx-auto rounded-3xl glass-panel p-7">
+                <h2 className="text-xl font-semibold text-white">Studio</h2>
+                <div className="mt-5 space-y-5">
+                  {([["Clips", clips, clipEdits], ["Custom Clips", customClips, customEdits]] as const)
+                    .map(([label, items, edits]) => items.length > 0 && (
+                      <div key={label} className="space-y-2">
+                        <h3 className="text-sm font-semibold studio-accent-text">{label}</h3>
+                        {items.map((clip) => (
+                          <button key={clip.id} type="button"
+                            className="flex w-full items-center gap-4 rounded-2xl bg-white/[0.05] px-4 py-3 text-left text-white hover:bg-white/10 disabled:opacity-50"
+                            disabled={isProcessing || exportingClipIds.has(clip.id) || !(audioStreamUrl || activeSourceUrl)}
+                            onClick={() => editInStudio(clip, edits)}>
+                            <span className="shrink-0 font-mono text-xs studio-accent-text">
+                              {formatSeconds(clip.start_sec)} – {formatSeconds(clip.end_sec)}
+                            </span>
+                            <span className="flex-1 truncate">{clip.title}</span>
+                            <ArrowRight className="h-4 w-4 shrink-0" />
+                          </button>
+                        ))}
+                      </div>
+                    ))}
+                </div>
+              </div>
+            </section>
+          )
+        )}
+
+        {captionModalPending && (
+          <div className={activeView !== "studio" ? "hidden" : navLayout === "left"
+            ? "flex min-h-full flex-1 pl-[256px] pr-8" : "flex min-h-full flex-1 px-6"}>
+            <CaptionPreviewModal
+              active={activeView === "studio"}
+              pending={captionModalPending}
+              segments={displaySegments}
+              selectedLanguage={selectedLanguage}
+              audioStreamUrl={audioStreamUrl}
+              onCancel={closeStudio}
+              onExportWithoutCaptions={(p) => {
+                closeStudio();
+                void startClipExport(p.clip, p.startSec, p.endSec, p.aspectRatio, p.webcamPosition, p.webcamCrop, false);
+              }}
+              onExportWithCaptions={(p, customCaptions, captionStyle) => {
+                closeStudio();
+                void startClipExport(p.clip, p.startSec, p.endSec, p.aspectRatio, p.webcamPosition, p.webcamCrop, true, customCaptions, captionStyle);
+              }}
+            />
+          </div>
         )}
 
         {activeView === "logs" && (
@@ -3003,7 +3142,6 @@ export function App() {
               appUpdateError={appUpdateError}
               onUpdateApp={() => void handleUpdateApp()}
               onCopyDiagnostics={() => void handleCopyDiagnostics()}
-              onClear={() => void handleClearLogs()}
               onReprobe={() => void runEnvProbe()}
               onToast={(title, variant, desc) => pushToast(title, variant, desc)}
             />
@@ -3027,41 +3165,6 @@ export function App() {
           setCamModalError(null);
         }}
         onConfirm={handleConfirmWebcamCrop}
-      />
-
-      {/* Portal Overlay: Caption Preview & Customization Studio */}
-      <CaptionPreviewModal
-        pending={captionModalPending}
-        segments={displaySegments}
-        selectedLanguage={selectedLanguage}
-        audioStreamUrl={audioStreamUrl}
-        onCancel={() => setCaptionModalPending(null)}
-        onExportWithoutCaptions={(p) => {
-          setCaptionModalPending(null);
-          void startClipExport(
-            p.clip,
-            p.startSec,
-            p.endSec,
-            p.aspectRatio,
-            p.webcamPosition,
-            p.webcamCrop,
-            false
-          );
-        }}
-        onExportWithCaptions={(p, customCaptions, captionStyle) => {
-          setCaptionModalPending(null);
-          void startClipExport(
-            p.clip,
-            p.startSec,
-            p.endSec,
-            p.aspectRatio,
-            p.webcamPosition,
-            p.webcamCrop,
-            true,
-            customCaptions,
-            captionStyle
-          );
-        }}
       />
 
       {/* Bottom-Right Overlay: Toast Notifications + Live Download Progress + Background Tool Setup Pill */}

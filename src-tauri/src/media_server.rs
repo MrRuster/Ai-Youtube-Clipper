@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn test_http_byte_range_streaming() {
-        let tmp = std::env::temp_dir().join("yttcliper_range_test.mp3");
+        let tmp = std::env::temp_dir().join("clipdive_range_test.mp3");
         std::fs::write(&tmp, b"0123456789ABCDEF").unwrap();
 
         let server = MediaServer::start();

@@ -1,6 +1,8 @@
-export type NavView = "input" | "transcript" | "clips" | "storage" | "custom" | "logs";
+import hinglishDictionary from "../workers/hinglish_dictionary.json";
 
-export type AppTheme = "vibe" | "dark";
+export type NavView = "input" | "transcript" | "clips" | "storage" | "custom" | "studio" | "logs";
+
+export type AppTheme = "lime" | "dark";
 
 export type NavLayout = "top" | "left";
 
@@ -347,7 +349,7 @@ export type PipelineEventPayload =
       speed: number;
     }
   | { kind: "transcription_done"; run_id: number; detected_language: string | null; segments: Segment[] }
-  | { kind: "clips_ready"; run_id: number; clips: ClipCandidate[] }
+  | { kind: "clips_ready"; run_id: number; selection_error?: string | null; clips: ClipCandidate[] }
   | {
       kind: "success";
       run_id: number;
@@ -442,29 +444,7 @@ export function buildYouTubeTimestampUrl(rawUrl: string, startSec: number): stri
 const DEVANAGARI_TEST_RE = /[\u0900-\u097F।॥]/;
 const DEVANAGARI_CHAR_RE = /[\u0900-\u097F]/;
 
-const HINGLISH_WORD_DICT: Record<string, string> = {
-  "मैं": "main", "में": "mein", "हूँ": "hoon", "हूं": "hoon", "है": "hai", "हैं": "hain",
-  "हो": "ho", "था": "tha", "थी": "thi", "थे": "the", "थीं": "thin",
-  "हाँ": "haan", "हां": "haan", "नहीं": "nahin", "नही": "nahi", "ना": "na", "मत": "mat",
-  "क्या": "kya", "क्यों": "kyun", "क्योंकि": "kyunki", "कैसे": "kaise", "कहाँ": "kahan",
-  "कहां": "kahan", "यहाँ": "yahan", "यहां": "yahan", "वहाँ": "wahan", "वहां": "wahan",
-  "कौन": "kaun", "कब": "kab", "और": "aur", "भी": "bhi", "अभी": "abhi", "कभी": "kabhi",
-  "ये": "ye", "यह": "yeh", "वो": "wo", "वह": "woh", "तो": "toh", "ही": "hi",
-  "पर": "par", "पे": "pe", "से": "se", "ने": "ne", "को": "ko", "का": "ka",
-  "के": "ke", "की": "ki", "कि": "ki", "हम": "hum", "तुम": "tum", "आप": "aap",
-  "मेरा": "mera", "मेरी": "meri", "मेरे": "mere", "भाई": "bhai", "यार": "yaar",
-  "अरे": "arre", "दोस्तों": "dosto", "दोस्त": "dost", "लोग": "log",
-  "देखो": "dekho", "देख": "dekh", "सुनो": "suno", "रुको": "ruko", "चलो": "chalo",
-  "बोलो": "bolo", "करो": "karo", "करना": "karna", "किया": "kiya", "दिया": "diya",
-  "लिया": "liya", "गया": "gaya", "गई": "gayi", "गयी": "gayi", "रहा": "raha",
-  "रही": "rahi", "रहे": "rahe", "होगा": "hoga", "हुआ": "hua", "अच्छा": "accha",
-  "अच्छी": "acchi", "ठीक": "theek", "बहुत": "bahut", "ज्यादा": "zyada", "ज़्यादा": "zyada",
-  "लेकिन": "lekin", "मगर": "magar", "अगर": "agar", "फिर": "phir", "अचानक": "achanak",
-  "इसलिए": "isliye", "पहले": "pehle", "बाद": "baad", "सिर्फ": "sirf", "बस": "bas",
-  "बिल्कुल": "bilkul", "एकदम": "ekdam", "मतलब": "matlab", "सच": "sach", "पता": "pata",
-  "सही": "sahi", "गलत": "galat", "मजा": "maza", "मज़ा": "maza", "कमाल": "kamaal",
-  "मस्त": "mast", "जबरदस्त": "zabardast", "ज़बरदस्त": "zabardast",
-};
+const HINGLISH_WORD_DICT: Record<string, string> = hinglishDictionary;
 
 const HINGLISH_INDEP_VOWELS: Record<string, string> = {
   "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo",

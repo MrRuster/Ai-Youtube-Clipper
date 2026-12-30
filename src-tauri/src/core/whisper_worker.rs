@@ -538,7 +538,9 @@ print(json.dumps(res))
     } else if gpu.vendor == GpuVendor::Amd && amd_accel_available {
         "AMD GPU Acceleration Ready".to_string()
     } else if gpu.vendor == GpuVendor::Amd {
-        "AMD AMF Video + CPU Whisper Ready".to_string()
+        "AMD AMF video available, speech GPU setup required".to_string()
+    } else if gpu.vendor == GpuVendor::Nvidia {
+        "NVIDIA GPU detected, CUDA speech setup required".to_string()
     } else {
         "CPU Mode Ready".to_string()
     };
@@ -565,6 +567,7 @@ impl WhisperWorkerRunner {
         audio_path: &Path,
         model_choice: &WhisperModelChoice,
         language: &str,
+        filter_language: bool,
         output_dir: &Path,
         cancel_token: &Arc<CancellationToken>,
         mut on_event: F,
@@ -602,7 +605,18 @@ impl WhisperWorkerRunner {
             _ => "en",
         };
 
+        let batch_size = if device_arg == "cuda" {
+            match crate::core::clip_evaluator::get_free_vram_bytes() / (1024 * 1024) {
+                6144.. => "8",
+                4096.. => "4",
+                3072.. => "2",
+                _ => "1",
+            }
+        } else {
+            "1"
+        };
         let mut cmd = python_command();
+        cmd.env("CLIPDIVE_FILTER_LANGUAGE", if filter_language { "1" } else { "0" });
         cmd.arg("-u")
             .arg(&worker_script)
             .arg("--audio")
@@ -617,7 +631,7 @@ impl WhisperWorkerRunner {
                 "--compute_type",
                 "int8_float16",
                 "--batch_size",
-                "8",
+                batch_size,
                 "--language",
                 lang_arg,
                 "--word_timestamps",
@@ -629,7 +643,7 @@ impl WhisperWorkerRunner {
             "CMD",
             "info",
             format!(
-                "python -u \"{}\" --audio \"{}\" --model {} --device {} --compute_type int8_float16 --batch_size 8 --language {} --word_timestamps",
+                "python -u \"{}\" --audio \"{}\" --model {} --device {} --compute_type int8_float16 --batch_size {batch_size} --language {} --word_timestamps",
                 worker_script.display(),
                 audio_path.display(),
                 model_choice.model_name(),
@@ -1104,6 +1118,7 @@ impl ClipEvaluatorRunner {
         language_mode: &str,
         ignore_other_language: bool,
         local_only: bool,
+        relook: bool,
         min_score: u8,
         exclude_ranges: &[(f64, f64)],
         _session_cache_dir: &Path,
@@ -1119,6 +1134,7 @@ impl ClipEvaluatorRunner {
             language_mode,
             ignore_other_language,
             local_only,
+            relook,
             min_score,
             exclude_ranges,
             cancel_token,
@@ -1150,13 +1166,13 @@ mod tests {
     #[test]
     fn test_is_program_files_path() {
         assert!(is_program_files_path(Path::new(
-            r"C:\Program Files\AI YouTube Cliper"
+            r"C:\Program Files\ClipDive"
         )));
         assert!(is_program_files_path(Path::new(
-            r"C:\Program Files (x86)\AI YouTube Cliper"
+            r"C:\Program Files (x86)\ClipDive"
         )));
         assert!(!is_program_files_path(Path::new(
-            r"C:\Users\alice\AppData\Roaming\com.aiyoutubecliper.app"
+            r"C:\Users\alice\AppData\Roaming\com.clipdive.desktop"
         )));
     }
 

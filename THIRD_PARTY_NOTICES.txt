@@ -1,8 +1,8 @@
-AI YouTube Clipper - Third-Party Notices & Attributions
+ClipDive - Third-Party Notices & Attributions
 =======================================================
 
-AI YouTube Clipper itself is proprietary software (Copyright (c) 2026 Mr Rust.
-All rights reserved. See LICENSE). The third-party libraries, tools, models,
+ClipDive is licensed under the MIT License (Copyright (c) 2026 Mr Rust).
+See LICENSE for the full terms. Third-party libraries, tools, models,
 and font assets below remain subject to their respective licenses.
 
 1. Rust Dependencies (src-tauri/Cargo.toml)
@@ -37,6 +37,8 @@ and font assets below remain subject to their respective licenses.
 - numpy — BSD-3-Clause (https://numpy.org)
 - av (PyAV) — BSD-3-Clause (https://pyav.basswood-io.com)
 - onnxruntime / onnxruntime-gpu / onnxruntime-directml — MIT (https://onnxruntime.ai)
+- NVIDIA cuDNN (nvidia-cudnn-cu13, downloaded separately for speaker identification)
+  — NVIDIA cuDNN software license (https://developer.nvidia.com/cudnn)
 - torch — BSD-3-Clause (https://pytorch.org)
 - indic-transliteration — MIT (https://github.com/indic-transliteration/indic_transliteration_py)
 - huggingface-hub — Apache-2.0 (https://github.com/huggingface/huggingface_hub)
@@ -48,7 +50,8 @@ and font assets below remain subject to their respective licenses.
 -----------------------------------------------------------------------
 - FFmpeg & FFprobe (BtbN/FFmpeg-Builds win64-lgpl) — LGPL v2.1+
   https://ffmpeg.org | https://github.com/BtbN/FFmpeg-Builds
-- yt-dlp — Unlicense
+- yt-dlp — source under the Unlicense. The separately downloaded Windows
+  PyInstaller executable is GPLv3+ (https://github.com/yt-dlp/yt-dlp#license).
   https://github.com/yt-dlp/yt-dlp
 - llama.cpp (ggml-org/llama.cpp Windows CUDA runtime) — MIT License
   https://github.com/ggml-org/llama.cpp
@@ -62,7 +65,7 @@ and font assets below remain subject to their respective licenses.
     GGUF quantizations by Unsloth (https://huggingface.co/unsloth).
   * License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
 - Whisper speech recognition models (via faster-whisper / Hugging Face Hub)
-  — MIT License (OpenAI Whisper weights / Systran CTranslate2 conversions)
+  — MIT License (OpenAI Whisper weights / Systran and Mobius Labs CTranslate2 conversions)
 - WeSpeaker ResNet34 ONNX (wespeaker_en_voxceleb_resnet34_LM.onnx)
   * Pretrained weights by WeSpeaker (https://github.com/wenet-e2e/wespeaker),
     converted and packaged in ONNX format by k2-fsa/sherpa-onnx

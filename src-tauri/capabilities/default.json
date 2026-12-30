@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for YTTCliper window controls, core events, and opener",
+  "description": "Default capabilities for ClipDive window controls, core events, and opener",
   "windows": ["main"],
   "permissions": [
     "core:default",

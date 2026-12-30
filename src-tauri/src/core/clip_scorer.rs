@@ -1,13 +1,17 @@
 use std::collections::HashSet;
 
-use crate::models::{format_hms, AudioPeak, ClipCandidate, Segment, Word};
+use crate::models::{format_hms, ClipCandidate, Segment, Word};
+use crate::models::AudioPeak;
 
+#[cfg(test)]
 const INITIAL_MIN_CLIP_SECS: f64 = 18.0;
+#[cfg(test)]
 const INITIAL_MAX_CLIP_SECS: f64 = 65.0;
 #[cfg(test)]
 const MORE_MIN_CLIP_SECS: f64 = 12.0;
 #[cfg(test)]
 const MORE_MAX_CLIP_SECS: f64 = 72.0;
+#[cfg(test)]
 const TARGET_CLIP_SECS: f64 = 38.0;
 #[cfg(test)]
 const MORE_BATCH_LIMIT: usize = 12;
@@ -147,6 +151,7 @@ fn has_hindi_or_hinglish_text(text: &str) -> bool {
         .any(|tok| STRICT_HINGLISH_MARKERS.contains(&tok.as_str()))
 }
 
+#[cfg(test)]
 fn is_hindi_hinglish_dominant(segments: &[Segment]) -> bool {
     if segments.is_empty() {
         return false;
@@ -235,6 +240,7 @@ fn window_has_streamer_presence(segs: &[&Segment]) -> bool {
 }
 
 struct RankedCandidate {
+    #[cfg_attr(not(test), allow(dead_code))]
     rank_value: f32,
     #[cfg_attr(not(test), allow(dead_code))]
     uncovered_bonus: f32,
@@ -598,7 +604,7 @@ pub fn filter_existing_clips_by_language(
                 .map(|s| s.text.split_whitespace().count())
                 .sum();
 
-            if kept_words < 5 {
+            if kept_words == 0 {
                 return None;
             }
             if orig_words > 0 && (kept_words as f64 / orig_words as f64) < 0.35 {
@@ -621,7 +627,7 @@ pub fn filter_existing_clips_by_language(
                     .split_whitespace()
                     .filter(|w| w.len() >= 3)
                     .collect();
-                if !title_tokens.is_empty() {
+                if clip.ai_score.is_none() && !title_tokens.is_empty() {
                     let preview_lower = new_preview.to_lowercase();
                     let surviving = title_tokens
                         .iter()
@@ -641,6 +647,7 @@ pub fn filter_existing_clips_by_language(
         .collect()
 }
 
+#[cfg(test)]
 /// Extracts script-analyzed clip candidates across the full transcript, combining
 /// narrative structure, hooks, insights, natural sentence boundaries, and optional audio peaks.
 pub fn generate_clip_candidates(
@@ -773,6 +780,7 @@ pub fn find_more_clip_candidates(
     added
 }
 
+#[cfg(test)]
 fn collect_ranked_candidates(
     segments: &[Segment],
     peaks: &[AudioPeak],
@@ -1384,49 +1392,12 @@ fn is_devanagari_char(c: char) -> bool {
 }
 
 fn devanagari_word_lookup(word: &str) -> Option<&'static str> {
-    match word {
-        "मैं" => Some("main"), "में" => Some("mein"), "हूँ" | "हूं" => Some("hoon"),
-        "है" => Some("hai"), "हैं" => Some("hain"), "हो" => Some("ho"),
-        "था" => Some("tha"), "थी" => Some("thi"), "थे" => Some("the"),
-        "हाँ" | "हां" => Some("haan"), "नहीं" | "नही" => Some("nahin"), "ना" => Some("na"),
-        "क्या" => Some("kya"), "क्यों" => Some("kyun"), "क्योंकि" => Some("kyunki"),
-        "कैसे" => Some("kaise"), "कहाँ" | "कहां" => Some("kahan"),
-        "यहाँ" | "यहां" => Some("yahan"), "वहाँ" | "वहां" => Some("wahan"),
-        "कौन" => Some("kaun"), "कब" => Some("kab"), "और" => Some("aur"),
-        "भी" => Some("bhi"), "अभी" => Some("abhi"), "कभी" => Some("kabhi"),
-        "ये" => Some("ye"), "यह" => Some("yeh"), "वो" => Some("wo"), "वह" => Some("woh"),
-        "तो" => Some("toh"), "ही" => Some("hi"), "पर" => Some("par"), "पे" => Some("pe"),
-        "से" => Some("se"), "ने" => Some("ne"), "को" => Some("ko"), "का" => Some("ka"),
-        "के" => Some("ke"), "की" => Some("ki"), "कि" => Some("ki"),
-        "हम" => Some("hum"), "तुम" => Some("tum"), "आप" => Some("aap"),
-        "मेरा" => Some("mera"), "मेरी" => Some("meri"), "मेरे" => Some("mere"),
-        "भाई" => Some("bhai"), "यार" => Some("yaar"), "अरे" => Some("arre"),
-        "दोस्तों" => Some("dosto"), "दोस्त" => Some("dost"), "लोग" => Some("log"),
-        "देखो" => Some("dekho"), "देख" => Some("dekh"), "सुनो" => Some("suno"),
-        "रुको" => Some("ruko"), "चलो" => Some("chalo"), "बोलो" => Some("bolo"),
-        "करो" => Some("karo"), "करना" => Some("karna"), "किया" => Some("kiya"),
-        "दिया" => Some("diya"), "लिया" => Some("liya"), "गया" => Some("gaya"),
-        "गई" | "गयी" => Some("gayi"), "रहा" => Some("raha"), "रही" => Some("rahi"),
-        "रहे" => Some("rahe"), "होगा" => Some("hoga"), "हुआ" => Some("hua"),
-        "अच्छा" => Some("accha"), "अच्छी" => Some("acchi"), "ठीक" => Some("theek"),
-        "बहुत" => Some("bahut"), "ज्यादा" | "ज़्यादा" => Some("zyada"),
-        "लेकिन" => Some("lekin"), "मगर" => Some("magar"), "अगर" => Some("agar"),
-        "फिर" => Some("phir"), "अचानक" => Some("achanak"), "इसलिए" => Some("isliye"),
-        "पहले" => Some("pehle"), "बाद" => Some("baad"), "सिर्फ" => Some("sirf"),
-        "बस" => Some("bas"), "बिल्कुल" => Some("bilkul"), "एकदम" => Some("ekdam"),
-        "मतलब" => Some("matlab"), "सच" => Some("sach"), "पता" => Some("pata"),
-        "सही" => Some("sahi"), "गलत" => Some("galat"), "गलती" => Some("galti"),
-        "तरीका" => Some("tarika"), "वजह" => Some("wajah"), "कारण" => Some("kaaran"),
-        "फायदा" => Some("fayda"), "नुकसान" => Some("nuksan"), "नियम" => Some("niyam"),
-        "मजा" | "मज़ा" => Some("maza"), "खतरनाक" => Some("khatarnak"),
-        "जबरदस्त" | "ज़बरदस्त" => Some("zabardast"), "कमाल" => Some("kamaal"),
-        "बवाल" => Some("bawal"), "मस्त" => Some("mast"), "पागल" => Some("pagal"),
-        "जरूरी" => Some("zaroori"), "बात" => Some("baat"), "असली" => Some("asli"),
-        "किस्सा" => Some("kissa"), "सब" => Some("sab"), "कुछ" => Some("kuch"),
-        "बदल" => Some("badal"), "ध्यान" => Some("dhyan"), "हमेशा" => Some("hamesha"),
-        "रखो" => Some("rakho"), "होता" => Some("hota"),
-        _ => None,
-    }
+    static WORDS: std::sync::LazyLock<std::collections::HashMap<String, String>> =
+        std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!("../../../workers/hinglish_dictionary.json"))
+                .expect("Invalid bundled Hinglish dictionary")
+        });
+    WORDS.get(word).map(String::as_str)
 }
 
 fn indep_vowel(c: char) -> Option<&'static str> {
@@ -2025,6 +1996,21 @@ mod tests {
 
         let off = split_and_filter_segments_by_language(&segs, "hi", false);
         assert_eq!(off.len(), 2);
+    }
+
+    #[test]
+    fn test_short_ai_highlight_survives_language_toggle() {
+        let segments = vec![make_seg(1, 0.0, 2.0, "भाई हेडशॉट नहीं!")];
+        let roman = convert_segments_to_hinglish(&segments);
+        assert_eq!(roman[0].text, "bhai headshot nahi!");
+        let clip = ClipCandidate {
+            id: "short".into(), title: "Surprise".into(), start_sec: 0.0, end_sec: 2.0,
+            duration_sec: 2.0, peak_energy: 0.0, words_per_sec: 1.5,
+            preview_text: String::new(), hook_tags: vec![], ai_score: Some(9), ai_reason: None,
+        };
+        let filtered = filter_existing_clips_by_language(&[clip], &segments, &segments);
+        assert_eq!(filtered[0].title, "Surprise");
+        assert!(filter_existing_clips_by_language(&[], &segments, &segments).is_empty());
     }
 
     #[test]

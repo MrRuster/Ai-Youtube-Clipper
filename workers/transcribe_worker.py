@@ -207,18 +207,7 @@ def load_faster_whisper_model(WhisperModel, model_name: str, device: str, comput
             })
             flush_gpu_memory()
 
-    emit({
-        "type": "cuda_fallback",
-        "message": f"CUDA failed to load Whisper ({model_name}): {last_err}. Falling back to slow CPU.",
-    })
-    cpu_threads = max(2, min(8, os.cpu_count() or 4))
-    return (
-        _load_whisper_offline_first(
-            WhisperModel, model_name, "cpu", "int8", cpu_threads=cpu_threads
-        ),
-        "cpu",
-        "int8",
-    )
+    raise RuntimeError(f"Could not load {model_name} on CUDA. Free GPU memory and retry. {last_err}")
 
 
 HINGLISH_INITIAL_PROMPT = (
@@ -231,62 +220,8 @@ HINDI_INITIAL_PROMPT = (
     "अरे भाई देखो, ओबीएस और जीपीयू पर एफपीएस और स्ट्रीम की लेटेंसी बिल्कुल सही चल रही है!"
 )
 
-_DEVANAGARI_WORD_DICT: dict[str, str] = {
-    "मैं": "main", "में": "mein", "हूँ": "hoon", "हूं": "hoon", "है": "hai", "हैं": "hain",
-    "हो": "ho", "था": "tha", "थी": "thi", "थे": "the", "थीं": "thin",
-    "हाँ": "haan", "हां": "haan", "नहीं": "nahin", "नही": "nahi", "ना": "na", "मत": "mat",
-    "क्या": "kya", "क्यों": "kyun", "क्योंकि": "kyunki", "कैसे": "kaise", "कैसा": "kaisa",
-    "कैसी": "kaisi", "कहाँ": "kahan", "कहां": "kahan", "यहाँ": "yahan", "यहां": "yahan",
-    "वहाँ": "wahan", "वहां": "wahan", "जहाँ": "jahan", "जहां": "jahan",
-    "कौन": "kaun", "कब": "kab", "किस": "kis", "किसे": "kise", "किसको": "kisko",
-    "किसका": "kiska", "किसकी": "kiski", "किसके": "kiske", "कितना": "kitna", "कितने": "kitne",
-    "कितनी": "kitni", "और": "aur", "भी": "bhi", "अभी": "abhi", "तभी": "tabhi",
-    "कभी": "kabhi", "सभी": "sabhi", "ये": "ye", "यह": "yeh", "वो": "wo", "वह": "woh",
-    "वे": "we", "तो": "toh", "ही": "hi", "पर": "par", "पे": "pe", "से": "se", "ने": "ne",
-    "को": "ko", "का": "ka", "के": "ke", "की": "ki", "कि": "ki",
-    "हम": "hum", "हमें": "humein", "तुम": "tum", "तुम्हें": "tumhein", "आप": "aap",
-    "आपको": "aapko", "मेरा": "mera", "मेरी": "meri", "मेरे": "mere", "तेरा": "tera",
-    "तेरी": "teri", "तेरे": "tere", "अपना": "apna", "अपनी": "apni", "अपने": "apne",
-    "उसका": "uska", "उसकी": "uski", "उसके": "uske", "इसका": "iska", "इसकी": "iski",
-    "इसके": "iske", "उनका": "unka", "उनकी": "unki", "उनके": "unke",
-    "इनका": "inka", "जिनका": "jinka", "कोई": "koi", "कुछ": "kuch", "सब": "sab",
-    "भाई": "bhai", "भैया": "bhaiya", "भाइयों": "bhaiyo", "यार": "yaar", "अरे": "arre",
-    "ओ": "o", "दोस्तों": "dosto", "दोस्त": "dost", "लोग": "log", "लोगों": "logon",
-    "देखो": "dekho", "देख": "dekh", "देखा": "dekha", "देखना": "dekhna",
-    "सुनो": "suno", "सुन": "sun", "सुना": "suna", "रुको": "ruko", "रुक": "ruk",
-    "सोचो": "socho", "सोच": "soch", "समझो": "samjho", "समझ": "samajh",
-    "बताओ": "batao", "बता": "bata", "बताता": "batata", "चलो": "chalo", "चल": "chal",
-    "चला": "chala", "बोलो": "bolo", "बोल": "bol", "बोला": "bola",
-    "करो": "karo", "कर": "kar", "करना": "karna", "करता": "karta", "करती": "karti",
-    "करते": "karte", "किया": "kiya", "दिया": "diya", "लिया": "liya", "दे": "de", "ले": "le",
-    "आओ": "aao", "आया": "aaya", "आयी": "aayi", "आई": "aayi", "आए": "aaye",
-    "जाओ": "jao", "जा": "ja", "गया": "gaya", "गयी": "gayi", "गई": "gayi", "गए": "gaye",
-    "रहा": "raha", "रही": "rahi", "रहे": "rahe", "होगा": "hoga", "होगी": "hogi", "होंगे": "honge",
-    "होता": "hota", "होती": "hoti", "होते": "hote", "हुआ": "hua", "हुई": "hui", "हुए": "hue",
-    "लगता": "lagta", "लगती": "lagti", "लगा": "laga", "लगी": "lagi", "लगे": "lage",
-    "अच्छा": "accha", "अच्छी": "acchi", "अच्छे": "acche", "ठीक": "theek", "बहुत": "bahut",
-    "ज्यादा": "zyada", "ज़्यादा": "zyada", "थोड़ा": "thoda", "थोड़ी": "thodi", "थोड़े": "thode",
-    "कम": "kam", "बड़ा": "bada", "बड़ी": "badi", "बड़े": "bade", "छोटा": "chhota",
-    "नया": "naya", "नयी": "nayi", "नई": "nayi", "पुराना": "purana",
-    "लेकिन": "lekin", "मगर": "magar", "अगर": "agar", "फिर": "phir", "अचानक": "achanak",
-    "इसलिए": "isliye", "पहले": "pehle", "बाद": "baad", "सिर्फ": "sirf", "बस": "bas",
-    "बिल्कुल": "bilkul", "एकदम": "ekdam", "जल्दी": "jaldi", "आराम": "aaram",
-    "मतलब": "matlab", "सच": "sach", "झूठ": "jhooth", "पता": "pata", "सही": "sahi",
-    "गलत": "galat", "गलती": "galti", "तरीका": "tarika", "वजह": "wajah", "कारण": "kaaran",
-    "फायदा": "fayda", "नुकसान": "nuksan", "नियम": "niyam", "कहानी": "kahani", "किस्सा": "kissa",
-    "मजा": "maza", "मज़ा": "maza", "मजे": "maze", "मज़े": "maze",
-    "खतरनाक": "khatarnak", "जबरदस्त": "zabardast", "ज़बरदस्त": "zabardast",
-    "कमाल": "kamaal", "बवाल": "bawal", "मस्त": "mast", "पागल": "pagal", "बेकार": "bekar",
-    "भागो": "bhaago", "मारो": "maaro", "बचाओ": "bachao", "खत्म": "khatam", "मर": "mar",
-    "इधर": "idhar", "उधर": "udhar", "ऐसा": "aisa", "वैसा": "waisa", "जैसा": "jaisa",
-    "यही": "yahi", "वही": "wahi", "पूरा": "poora", "पूरी": "poori", "शायद": "shayad",
-    "जरूर": "zaroor", "ज़रूर": "zaroor", "जरूरी": "zaroori", "ज़िन्दगी": "zindagi",
-    "बात": "baat", "चीज": "cheez", "चीज़": "cheez", "काम": "kaam", "समय": "samay",
-    "दिन": "din", "रात": "raat", "आज": "aaj", "कल": "kal", "अब": "ab", "तब": "tab", "जब": "jab",
-    "वाला": "wala", "वाली": "wali", "वाले": "wale", "जी": "ji", "ध्यान": "dhyan",
-    "एक": "ek", "दो": "do", "तीन": "teen", "चार": "char", "पाँच": "paanch", "पांच": "paanch",
-    "सौ": "sau", "हजार": "hazaar", "हज़ार": "hazaar", "लाख": "lakh", "करोड़": "crore",
-}
+with open(os.path.join(os.path.dirname(__file__), "hinglish_dictionary.json"), encoding="utf-8") as dictionary:
+    _DEVANAGARI_WORD_DICT: dict[str, str] = json.load(dictionary)
 
 _INDEP_VOWELS: dict[str, str] = {
     "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo",
@@ -569,13 +504,14 @@ def resolve_language_options(language_mode: str, model_name: str = "") -> tuple[
       (large-v3, medium, small). Note: large-v3-turbo was distilled without translation training.
     """
     mode = (language_mode or "en").strip().lower()
+    filter_lang = (os.environ.get("CLIPDIVE_FILTER_LANGUAGE") or os.environ.get("YTTCLIPER_FILTER_LANGUAGE")) == "1"
     if mode == "hinglish":
-        return "hi", "transcribe", False, HINDI_INITIAL_PROMPT
+        return "hi", "transcribe", filter_lang, HINDI_INITIAL_PROMPT
     if mode in ("hi", "hindi"):
-        return "hi", "transcribe", False, HINDI_INITIAL_PROMPT
+        return "hi", "transcribe", filter_lang, HINDI_INITIAL_PROMPT
     m_lower = (model_name or "").strip().lower()
-    if "turbo" in m_lower:
-        return "en", "transcribe", False, None
+    if "turbo" in m_lower or filter_lang:
+        return "en", "transcribe", filter_lang, None
     return None, "translate", False, None
 
 
@@ -1267,14 +1203,8 @@ def main():
                         language_mode=args.language,
                     )
                     return
-            elif req_device == "cuda":
-                emit({
-                    "type": "cuda_fallback",
-                    "message": (
-                        f"CUDA requested but unavailable (ct2_devs={diag['ctranslate2_cuda_devices']}, "
-                        f"ct2_err={diag['ctranslate2_error']}). Falling back to slower CPU."
-                    ),
-                })
+            if req_device == "cuda":
+                raise RuntimeError("CUDA transcription unavailable. Check the NVIDIA driver and faster-whisper installation.")
 
         # 2. AMD GPU acceleration (ROCm -> whisper.cpp Vulkan -> DirectML -> CPU fallback)
         if req_device in ("auto", "amd", "rocm", "directml", "vulkan"):
@@ -1315,7 +1245,10 @@ def main():
                 except Exception as e:
                     emit({"type": "warning", "message": f"DirectML (ONNX) fallback: {e}"})
 
-        # 3. CPU fallback via faster-whisper
+        if req_device in ("amd", "directml", "vulkan", "rocm"):
+            raise RuntimeError("No supported AMD speech engine available. Check GPU drivers and DirectML.")
+
+        # CPU transcription is reserved for machines explicitly using CPU mode.
         if importlib.util.find_spec("faster_whisper") is not None:
             run_faster_whisper(
                 audio_path,

@@ -4,7 +4,7 @@ Lightweight Streamer vs. Game Speaker Diarizer (ONNX Runtime <= 0.4 GB VRAM, Low
 
 Runs sequentially after Whisper unloads:
 - Loads a lightweight ~25 MB WeSpeaker ResNet34 ONNX voiceprint model (no HF token, no Pyannote)
-  via onnxruntime (CUDAExecutionProvider -> DmlExecutionProvider -> CPUExecutionProvider).
+  via ONNX Runtime on CUDA or DirectML.
 - Samples one clean 2.5-second voiced window per transcript segment directly via PyAV seek
   (never scans the full 10-hour waveform).
 - Combines each segment's voice embedding with its Stereo Mono-Center Mic Score (L/R correlation).
@@ -68,11 +68,12 @@ def ensure_speaker_model(custom_path: str | None = None) -> str | None:
         return custom_path
 
     candidate_dirs = []
-    env_models_dir = os.environ.get("YTTCLIPER_MODELS_DIR", "").strip()
+    env_models_dir = (os.environ.get("CLIPDIVE_MODELS_DIR") or os.environ.get("YTTCLIPER_MODELS_DIR") or "").strip()
     if env_models_dir:
         candidate_dirs.append(env_models_dir)
     candidate_dirs.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"))
     app_data_root = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    candidate_dirs.append(os.path.join(app_data_root, "com.clipdive.desktop", "data", "models"))
     candidate_dirs.append(os.path.join(app_data_root, "com.aiyoutubecliper.app", "data", "models"))
 
     models_dir = None
@@ -104,7 +105,7 @@ def ensure_speaker_model(custom_path: str | None = None) -> str | None:
     for url in MODEL_URLS:
         try:
             emit({"type": "status", "message": "Downloading lightweight voiceprint model (~25 MB)..."})
-            req = urllib.request.Request(url, headers={"User-Agent": "AIYouTubeCliper/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "ClipDive/0.7.0"})
             with urllib.request.urlopen(req, timeout=45) as resp, open(tmp_target, "wb") as out_f:
                 while True:
                     chunk = resp.read(256 * 1024)
@@ -126,7 +127,15 @@ def ensure_speaker_model(custom_path: str | None = None) -> str | None:
 
 
 def create_ort_session(model_path: str):
-    """Creates an ONNX Runtime InferenceSession with strict <=0.4 GB VRAM and CPU fallback."""
+    """Use the app-local GPU runtime without replacing Whisper's system ONNX package."""
+    data_dir = os.environ.get("CLIPDIVE_DATA_DIR") or os.environ.get("YTTCLIPER_DATA_DIR")
+    if data_dir:
+        runtime = os.path.join(data_dir, "speaker_gpu")
+        if os.path.isdir(runtime):
+            sys.path.insert(0, runtime)
+            cudnn = os.path.join(runtime, "nvidia", "cudnn", "bin")
+            if os.path.isdir(cudnn):
+                os.environ["PATH"] = cudnn + os.pathsep + os.environ.get("PATH", "")
     import onnxruntime as ort
 
     available = ort.get_available_providers()
@@ -140,13 +149,12 @@ def create_ort_session(model_path: str):
                     "arena_extend_strategy": "kSameAsRequested",
                 },
             ),
-            "CPUExecutionProvider",
         ])
     if "DmlExecutionProvider" in available:
-        candidates.append(["DmlExecutionProvider", "CPUExecutionProvider"])
-    candidates.append(["CPUExecutionProvider"])
+        candidates.append(["DmlExecutionProvider"])
 
     opts = ort.SessionOptions()
+    opts.log_severity_level = 3
     opts.intra_op_num_threads = max(1, min(4, os.cpu_count() or 2))
     opts.inter_op_num_threads = 1
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -154,11 +162,13 @@ def create_ort_session(model_path: str):
     for provs in candidates:
         try:
             sess = ort.InferenceSession(model_path, sess_options=opts, providers=provs)
+            sess.disable_fallback()
             active = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"
-            return sess, active
+            if active in ("CUDAExecutionProvider", "DmlExecutionProvider"):
+                return sess, active
         except Exception:
             continue
-    raise RuntimeError("Failed to initialize ONNX Runtime session for speaker voiceprint model")
+    raise RuntimeError("Speaker identification needs a CUDA or DirectML ONNX provider")
 
 
 def _hz_to_mel(hz: np.ndarray | float) -> np.ndarray | float:
@@ -695,8 +705,9 @@ def analyze_speaker_voiceprints(
             input_name = session.get_inputs()[0].name
             emit({"type": "status", "message": f"Speaker Diarizer active ({active_provider})"})
         except Exception as exc:
-            emit({"type": "warning", "message": f"ONNX voiceprint init failed, using acoustic fallback: {exc}"})
-            session = None
+            raise RuntimeError(f"Speaker identification skipped: {exc}") from exc
+    else:
+        raise RuntimeError("Speaker identification skipped: missing model")
 
     reader = AudioWindowReader(audio_path)
     embeddings: list[np.ndarray | None] = [None] * len(segments)
@@ -814,12 +825,11 @@ def analyze_speaker_voiceprints(
             is_stereo_separated,
         )
 
-        # Safety guard: never allow 0 streamer segments if transcript has voiced speech and wasn't manually locked
+        # A failed automatic match leaves the speaker unknown. Never invent a positive match.
         if streamer_count == 0 and any(voiced_flags) and not locked_manually:
             for seg in segments:
-                seg["is_streamer"] = True
-                seg["streamer_score"] = max(0.55, float(seg.get("streamer_score") or 0.55))
-            streamer_count = len(segments)
+                seg["is_streamer"] = None
+                seg["streamer_score"] = None
 
         data["segments"] = segments
         with open(transcript_path, "w", encoding="utf-8") as f:

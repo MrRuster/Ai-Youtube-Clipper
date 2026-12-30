@@ -797,7 +797,7 @@ impl Downloader {
         let py_script = r#"
 import json, sys, urllib.request
 url = sys.argv[1]
-req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "AIYouTubeCliper"})
+req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "ClipDive"})
 with urllib.request.urlopen(req, timeout=12) as resp:
     data = json.loads(resp.read().decode("utf-8"))
 assets = data.get("assets") or []
@@ -878,7 +878,7 @@ urls = sys.argv[2:]
 tmp_path = out_path + ".part"
 for u in urls:
     try:
-        req = urllib.request.Request(u, headers={"User-Agent": "AIYouTubeCliper/1.0"})
+        req = urllib.request.Request(u, headers={"User-Agent": "ClipDive/0.7.0"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             if getattr(resp, "status", 200) != 200:
                 continue
@@ -1587,12 +1587,12 @@ mod tests {
     fn test_github_repo_normalization_and_semver_compare() {
         assert_eq!(normalize_github_repo(""), None);
         assert_eq!(
-            normalize_github_repo("https://github.com/acme/yttcliper/"),
-            Some("acme/yttcliper".to_string())
+            normalize_github_repo("https://github.com/acme/clipdive/"),
+            Some("acme/clipdive".to_string())
         );
         assert_eq!(
-            normalize_github_repo("acme/yttcliper.git"),
-            Some("acme/yttcliper".to_string())
+            normalize_github_repo("acme/clipdive.git"),
+            Some("acme/clipdive".to_string())
         );
         assert!(is_newer_semver("0.3.0", "v0.3.1"));
         assert!(is_newer_semver("0.3.0", "0.4.0"));

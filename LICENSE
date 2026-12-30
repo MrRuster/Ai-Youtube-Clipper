@@ -1,18 +1,21 @@
-All Rights Reserved
+MIT License
 
-Copyright (c) 2026 Mr Rust. All rights reserved.
+Copyright (c) 2026 Mr Rust
 
-This software, its source code, user interface designs, branding, installers,
-and accompanying documentation ("AI YouTube Clipper") are the proprietary
-property of Mr Rust.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-No part of this software may be copied, reproduced, modified, redistributed,
-published, sublicensed, sold, or used to create derivative works without the
-prior written permission of the copyright holder, except as expressly permitted
-by applicable law.
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
-Third-party open-source libraries, external tools, pretrained models, and font
-assets referenced, downloaded on demand, or bundled with this software remain
-the property of their respective copyright holders and are governed solely by
-their own license terms. See THIRD_PARTY_NOTICES.txt for legally required
-attributions and license notices.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

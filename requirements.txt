@@ -1,4 +1,4 @@
-# Core Python worker dependencies for AI YouTube Cliper (Python 3.11+)
+# Core Python worker dependencies for ClipDive (Python 3.11+)
 # ---------------------------------------------------------------------------
 # GPU notes:
 # - NVIDIA CUDA (recommended): install PyTorch with CUDA support, e.g.:

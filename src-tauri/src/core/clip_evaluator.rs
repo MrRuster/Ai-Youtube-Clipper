@@ -4,7 +4,7 @@
 //! - Requires NO Python, NO Ollama, NO Hugging Face token, and NO C++ compiler.
 //! - Reuses an already-downloaded HF Hub GGUF cache or `data/models/gguf/` before downloading.
 //! - Reuses an existing `llama-server.exe` + `ggml-cuda.dll` in `data/llama/` (or legacy
-//!   `%LOCALAPPDATA%\com.aiyoutubecliper.app\llama`) before auto-downloading the official
+//!   `%LOCALAPPDATA%\com.clipdive.desktop\llama` or legacy `%LOCALAPPDATA%\com.aiyoutubecliper.app\llama`) before auto-downloading the official
 //!   `ggml-org/llama.cpp` Windows CUDA 12.4 portable release zips.
 //! - Launches an ephemeral loopback `llama-server` strictly on GPU (`--n-gpu-layers 99`)
 //!   and terminates it unconditionally via a `Drop` guard on exit, error, or cancellation.
@@ -30,25 +30,48 @@ use crate::models::{apply_low_priority_no_window, CancellationToken, ClipCandida
 
 pub const PRIMARY_REPO_ID: &str = "unsloth/gemma-4-E4B-it-GGUF";
 pub const PRIMARY_FILENAME: &str = "gemma-4-E4B-it-Q4_K_M.gguf";
-/// 5.2 GiB minimum free VRAM for Gemma 4 E4B Q4_K_M.
-pub const PRIMARY_MIN_FREE_VRAM_BYTES: u64 = 5_583_457_484;
+/// Leave room for GPU-resident embedding tables and the attention cache.
+/// 5.5 GiB minimum free VRAM for Gemma 4 E4B Q4_K_M.
+pub const PRIMARY_MIN_FREE_VRAM_BYTES: u64 = 5632 * 1024 * 1024;
 
 pub const COMPACT_REPO_ID: &str = "unsloth/gemma-4-E2B-it-GGUF";
 pub const COMPACT_FILENAME: &str = "gemma-4-E2B-it-Q4_K_M.gguf";
-/// 3.4 GiB minimum free VRAM for Gemma 4 E2B Q4_K_M.
-pub const COMPACT_MIN_FREE_VRAM_BYTES: u64 = 3_650_722_201;
+/// 3.75 GiB minimum free VRAM for Gemma 4 E2B Q4_K_M.
+pub const COMPACT_MIN_FREE_VRAM_BYTES: u64 = 3840 * 1024 * 1024;
 
 const LLAMA_RELEASES_API: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10";
-const USER_AGENT: &str = "AIYouTubeCliper/0.5.0";
+const USER_AGENT: &str = "ClipDive/0.7.0";
 const CUDART_ZIP_NAME: &str = "cudart-llama-bin-win-cuda-12.4-x64.zip";
 
 #[allow(dead_code)]
 pub const DEFAULT_MIN_SCORE: u8 = 7;
-pub const MAX_WINDOW_SECS: f64 = 420.0;
-pub const MAX_WINDOW_CHARS: usize = 3600;
+pub const MAX_WINDOW_SECS: f64 = 900.0;
+pub const MAX_WINDOW_CHARS: usize = 11000;
+// Decimal GB. Leave space for transient CUDA allocations and desktop activity.
+const GEMMA_VRAM_LIMIT: u64 = 7_000_000_000;
+const MIB: u64 = 1024 * 1024;
+
+fn context_options(free: u64, primary: bool) -> impl Iterator<Item = usize> {
+    // Minimum free memory includes headroom above the measured E4B allocation.
+    [(90112, 6800), (81920, 6650), (65536, 6400), (32768, 6100), (16384, 5800), (8192, 0)]
+        .into_iter()
+        .filter(move |&(tokens, minimum_mib)| {
+            free >= minimum_mib * MIB && (primary || tokens <= 16384)
+        })
+        .map(|(tokens, _)| tokens)
+}
+
+fn transcript_char_limit(context: usize) -> usize {
+    match context {
+        0..=8192 => 4500,
+        8193..=16384 => MAX_WINDOW_CHARS,
+        _ => 2 * MAX_WINDOW_CHARS,
+    }
+}
 pub const OVERLAP_SECS: f64 = 60.0;
-const MERGE_GAP_SECS: f64 = 8.0;
+// Gemma joins a setup and payoff in one pick. Only reconcile overlapping cuts here.
+const MERGE_GAP_SECS: f64 = 0.0;
 const MAX_MERGED_SECS: f64 = 120.0;
 const MAX_DEDUPE_OVERLAP_RATIO: f64 = 0.4;
 const MAX_EXCLUDE_OVERLAP_RATIO: f64 = 0.35;
@@ -82,7 +105,7 @@ fn clip_selection_schema() -> Value {
         "properties": {
             "clips": {
                 "type": "array",
-                "maxItems": 2,
+                "maxItems": 5,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -108,9 +131,7 @@ fn clip_selection_schema() -> Value {
                             "enum": ["hinglish", "hindi", "english", "other"]
                         },
                         "worth_sharing": { "type": "boolean" },
-                        "score": { "type": "integer", "minimum": 1, "maximum": 10 },
-                        "title": { "type": "string" },
-                        "reason": { "type": "string" }
+                        "title": { "type": "string" }
                     },
                     "required": [
                         "start_sec",
@@ -122,9 +143,7 @@ fn clip_selection_schema() -> Value {
                         "category",
                         "detected_lang",
                         "worth_sharing",
-                        "score",
-                        "title",
-                        "reason"
+                        "title"
                     ],
                     "additionalProperties": false
                 }
@@ -143,16 +162,14 @@ fn review_schema() -> Value {
             "is_just_reaction_without_cause": { "type": "boolean" },
             "is_ordinary_shopping_or_menu_talk": { "type": "boolean" },
             "is_stream_or_tech_talk": { "type": "boolean" },
-            "stranger_would_share_it": { "type": "boolean" },
-            "final_score": { "type": "integer", "minimum": 1, "maximum": 10 }
+            "stranger_would_share_it": { "type": "boolean" }
         },
         "required": [
             "what_literally_happens",
             "is_just_reaction_without_cause",
             "is_ordinary_shopping_or_menu_talk",
             "is_stream_or_tech_talk",
-            "stranger_would_share_it",
-            "final_score"
+            "stranger_would_share_it"
         ],
         "additionalProperties": false
     })
@@ -196,7 +213,9 @@ pub fn get_free_vram_bytes() -> u64 {
 }
 
 fn resolve_llama_dir() -> PathBuf {
-    if let Ok(env_data) = std::env::var("YTTCLIPER_DATA_DIR") {
+    if let Ok(env_data) = std::env::var("CLIPDIVE_DATA_DIR")
+        .or_else(|_| std::env::var("YTTCLIPER_DATA_DIR"))
+    {
         let trimmed = env_data.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed).join("llama");
@@ -670,6 +689,7 @@ impl<'a> LlamaServerGuard<'a> {
         server_exe: &Path,
         model_path: &Path,
         port: u16,
+        context: usize,
         cancel_token: Option<&'a Arc<CancellationToken>>,
     ) -> Result<Self, String> {
         let mut cmd = Command::new(server_exe);
@@ -682,8 +702,13 @@ impl<'a> LlamaServerGuard<'a> {
             &port.to_string(),
             "--n-gpu-layers",
             "99",
+            // Gemma stores input embeddings separately even when all layers are offloaded.
+            "--override-tensor",
+            ".*embd.*=CUDA0",
+            "--fit",
+            "off",
             "--ctx-size",
-            "4096",
+            &context.to_string(),
             "--batch-size",
             "512",
             "--parallel",
@@ -705,7 +730,7 @@ impl<'a> LlamaServerGuard<'a> {
             "CMD",
             "info",
             format!(
-                "\"{}\" --model \"{}\" --host 127.0.0.1 --port {} --n-gpu-layers 99 --ctx-size 4096 --batch-size 512 --parallel 1 --flash-attn on --no-webui --log-disable",
+                "\"{}\" --model \"{}\" --host 127.0.0.1 --port {} --n-gpu-layers 99 --override-tensor .*embd.*=CUDA0 --fit off --ctx-size {context} --batch-size 512 --parallel 1 --flash-attn on --no-webui --log-disable",
                 server_exe.display(),
                 model_path.display(),
                 port
@@ -757,13 +782,14 @@ impl<'a> LlamaServerGuard<'a> {
         String::new()
     }
 
-    fn wait_for_health(&mut self, timeout_secs: u64) -> Result<(), String> {
+    fn wait_for_health(&mut self, timeout_secs: u64, before_free: u64) -> Result<u64, String> {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(2))
             .timeout_read(Duration::from_secs(2))
             .build();
         let url = format!("http://127.0.0.1:{}/health", self.port);
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let mut peak = 0;
 
         while Instant::now() < deadline {
             if is_cancelled(self.cancel_token) {
@@ -780,11 +806,19 @@ impl<'a> LlamaServerGuard<'a> {
                     ));
                 }
             }
+            let free = get_free_vram_bytes();
+            if free == 0 {
+                return Err("Unable to verify CUDA memory usage".to_string());
+            }
+            peak = peak.max(before_free.saturating_sub(free));
+            if peak >= GEMMA_VRAM_LIMIT {
+                return Err("Gemma reached the 7 GB GPU budget".to_string());
+            }
             if let Ok(resp) = agent.get(&url).call() {
                 if resp.status() == 200 {
                     if let Ok(val) = resp.into_json::<Value>() {
                         if val.get("status").and_then(Value::as_str) == Some("ok") {
-                            return Ok(());
+                            return Ok(peak);
                         }
                     }
                 }
@@ -1084,6 +1118,19 @@ fn build_transcript_windows(
             j += 1;
         }
 
+        // Look back only through the final quarter so a pause cannot stall progress.
+        if j < n && win.len() >= 4 {
+            let earliest = i + win.len() * 3 / 4;
+            let boundary = (earliest..=j).rev().find(|&k| {
+                cleaned[k].start - cleaned[k - 1].end >= 1.3
+            }).or_else(|| (earliest..=j).rev().find(|&k| {
+                cleaned[k - 1].text.trim_end().ends_with(['.', '!', '?', '।'])
+            }));
+            if let Some(k) = boundary {
+                j = k;
+                win.truncate(j - i);
+            }
+        }
         if !win.is_empty() {
             windows.push(win);
         }
@@ -1096,15 +1143,20 @@ fn build_transcript_windows(
             .and_then(|w| w.last())
             .map(|s| s.end)
             .unwrap_or(win_start);
-        let overlap_target = win_end - overlap_secs;
-        let mut next_i = j;
-        for k in (i + 1..j).rev() {
-            if cleaned[k].start <= overlap_target {
-                next_i = k;
-                break;
-            }
+        let pause = cleaned[j].start - win_end;
+        let overlap = if pause >= 5.0 {
+            0.0
+        } else if pause >= 1.3 {
+            overlap_secs.min(20.0)
+        } else {
+            overlap_secs
+        };
+        // Bound repeated work even in dense sections that hit the text limit first.
+        let earliest = i + (j - i).div_ceil(2);
+        i = j;
+        while i > earliest && cleaned[i - 1].end > win_end - overlap {
+            i -= 1;
         }
-        i = (i + 1).max(next_i);
     }
 
     windows
@@ -1176,9 +1228,9 @@ fn build_window_messages(
             ""
         };
         lines.push(format!(
-            "[{}-{}s] {}{}",
-            seg.start.round() as i64,
-            seg.end.round() as i64,
+            "[{:.3}-{:.3}s] {}{}",
+            seg.start,
+            seg.end,
             tag,
             seg.text
         ));
@@ -1190,7 +1242,7 @@ fn build_window_messages(
         rulebook
     );
     let user_msg = format!(
-        "Target language: {}\n{}\n{}Window: {}s to {}s\nLines tagged [G] were detected as game/NPC audio rather than the creator.\n\nTranscript:\n{}\n\nApply the rulebook and return JSON {{\"clips\": [...]}} (max 2 clips; return {{\"clips\": []}} if nothing meets the bar).",
+        "Target language: {}\n{}\n{}Window: {}s to {}s\nLines tagged [G] were detected as game/NPC audio rather than the creator.\n\nTranscript:\n{}\n\nApply the rulebook and return JSON {{\"clips\": [...]}} (up to 5 distinct clips, never fill a quota; return {{\"clips\": []}} if nothing meets the bar).",
         lang_label,
         other_lang_rule,
         exclude_note,
@@ -1225,7 +1277,7 @@ fn select_clips_in_window(
         "messages": messages,
         "temperature": 0.1,
         "top_p": 0.9,
-        "max_tokens": 420,
+        "max_tokens": 1400,
         "stream": false,
         "response_format": {
             "type": "json_schema",
@@ -1254,20 +1306,15 @@ fn select_clips_in_window(
         .and_then(|m| m.get("content"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    Ok(parse_clips_payload(content))
-}
-
-fn parse_score_1_to_10(val: Option<&Value>) -> Option<u8> {
-    let v = val?;
-    let f = match v {
-        Value::Number(n) => n.as_f64()?,
-        Value::String(s) => s.trim().parse::<f64>().ok()?,
-        _ => return None,
-    };
-    if !f.is_finite() {
-        return None;
+    let picks = parse_clips_payload(content);
+    if picks.is_empty() {
+        let response: Value = serde_json::from_str(&strip_thinking_and_fences(content))
+            .map_err(|_| "Incomplete highlight response")?;
+        if response["clips"].as_array().is_none_or(|items| !items.is_empty()) {
+            return Err("Invalid highlight selection".into());
+        }
     }
-    Some(f.round().clamp(1.0, 10.0) as u8)
+    Ok(picks)
 }
 
 fn join_segment_text(segments: &[Segment], start_sec: f64, end_sec: f64, sep: &str) -> String {
@@ -1290,7 +1337,6 @@ fn build_llm_clip(
     total_duration: f64,
     language_mode: &str,
     ignore_other_language: bool,
-    min_score: u8,
     pick_index: usize,
     model_short_tag: &str,
 ) -> Option<ClipCandidate> {
@@ -1313,11 +1359,6 @@ fn build_llm_clip(
         return None;
     }
     if pick.get("worth_sharing").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-
-    let score_val = parse_score_1_to_10(pick.get("score"))?;
-    if score_val < min_score {
         return None;
     }
 
@@ -1345,8 +1386,15 @@ fn build_llm_clip(
         return None;
     }
 
-    let mut start_sec = raw_start.max(win_start);
-    let mut end_sec = raw_end.min(win_end);
+    // Resolve rounded model output to the nearest true line edge before finding overlaps.
+    let nearest = |time: f64, edge: fn(&WindowSegment) -> f64| {
+        window.iter().map(edge)
+            .min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs()))
+            .filter(|value| (value - time).abs() <= 0.5)
+            .unwrap_or(time)
+    };
+    let mut start_sec = nearest(raw_start, |s| s.start).max(win_start);
+    let mut end_sec = nearest(raw_end, |s| s.end).min(win_end);
     if total_duration > 0.0 {
         end_sec = end_sec.min(total_duration);
     }
@@ -1369,8 +1417,8 @@ fn build_llm_clip(
         return None;
     }
     if dur > MAX_MERGED_SECS {
-        end_sec = start_sec + MAX_MERGED_SECS;
-        dur = MAX_MERGED_SECS;
+        end_sec = overlapping.iter().rev().find(|seg| seg.end <= start_sec + MAX_MERGED_SECS)?.end;
+        dur = end_sec - start_sec;
     }
 
     let joined_text = join_segment_text(all_segments, start_sec, end_sec, " ");
@@ -1396,13 +1444,6 @@ fn build_llm_clip(
         };
     }
 
-    let reason = take_chars(
-        pick.get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim(),
-        140,
-    );
     let words_per_sec = round_n(
         joined_text.split_whitespace().count() as f64 / dur.max(1.0),
         2,
@@ -1420,12 +1461,9 @@ fn build_llm_clip(
         end_sec: round_n(end_sec, 3),
         duration_sec: round_n(dur, 3),
         preview_text,
-        hook_tags: vec![
-            format!("Score {}/10", score_val),
-            model_short_tag.to_string(),
-        ],
-        ai_score: Some(score_val),
-        ai_reason: if reason.is_empty() { None } else { Some(reason) },
+        hook_tags: vec![model_short_tag.to_string()],
+        ai_score: None,
+        ai_reason: None,
     })
 }
 
@@ -1449,12 +1487,12 @@ fn merge_and_dedupe_clips(
     max_merged_secs: f64,
     max_overlap_ratio: f64,
 ) -> Vec<ClipCandidate> {
-    // 1. Deduplicate overlapping picks (keep higher score).
+    // 1. Deduplicate overlapping picks (keep longer clip, tie-break by earlier start).
     let mut ranked = candidates;
     ranked.sort_by(|a, b| {
-        let sa = a.ai_score.unwrap_or(0);
-        let sb = b.ai_score.unwrap_or(0);
-        sb.cmp(&sa).then_with(|| a.start_sec.total_cmp(&b.start_sec))
+        b.duration_sec
+            .total_cmp(&a.duration_sec)
+            .then_with(|| a.start_sec.total_cmp(&b.start_sec))
     });
 
     let mut unique: Vec<ClipCandidate> = Vec::new();
@@ -1479,11 +1517,11 @@ fn merge_and_dedupe_clips(
         if let Some(prev) = merged.last_mut() {
             let gap = clip.start_sec - prev.end_sec;
             let combined_dur = clip.end_sec - prev.start_sec;
-            if gap <= merge_gap_secs && combined_dur <= max_merged_secs {
+            if gap < merge_gap_secs && combined_dur <= max_merged_secs {
                 let new_start = prev.start_sec;
-                let new_end = clip.end_sec;
+                let new_end = prev.end_sec.max(clip.end_sec);
                 let new_dur = new_end - new_start;
-                let best = if prev.ai_score.unwrap_or(0) >= clip.ai_score.unwrap_or(0) {
+                let best = if prev.duration_sec >= clip.duration_sec {
                     prev.clone()
                 } else {
                     clip.clone()
@@ -1530,12 +1568,11 @@ fn review_selected_clip(
     clip: &ClipCandidate,
     all_segments: &[Segment],
     rulebook: &str,
-    min_score: u8,
     model_short_tag: &str,
-) -> Option<ClipCandidate> {
+) -> Result<Option<ClipCandidate>, String> {
     let full_text = join_segment_text(all_segments, clip.start_sec, clip.end_sec, "\n");
     if full_text.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let messages = vec![
@@ -1549,7 +1586,7 @@ fn review_selected_clip(
         json!({
             "role": "user",
             "content": format!(
-                "Proposed title: {}\nTranscript:\n\"\"\"{}\"\"\"\n\nAnswer honestly strictly from the words above:\n1. what_literally_happens: 1 plain sentence summarizing only what is actually written.\n2. is_just_reaction_without_cause: true if it is just swearing, shock, or emotion without explaining what caused it.\n3. is_ordinary_shopping_or_menu_talk: true if it is mainly naming/shouting an item or browsing a store/menu/options.\n4. is_stream_or_tech_talk: true if it is about streaming setup, software, hardware, quality, settings, or wrong stream.\n5. stranger_would_share_it: true ONLY if a stranger scrolling Reels would genuinely laugh, gasp, or share this with a friend.\n6. final_score: 1-10.",
+                "Proposed title: {}\nTranscript:\n\"\"\"{}\"\"\"\n\nAnswer honestly strictly from the words above:\n1. what_literally_happens: 1 plain sentence summarizing only what is actually written.\n2. is_just_reaction_without_cause: true if it is just swearing, shock, or emotion without explaining what caused it.\n3. is_ordinary_shopping_or_menu_talk: true if it is mainly naming/shouting an item or browsing a store/menu/options.\n4. is_stream_or_tech_talk: true if it is about streaming setup, software, hardware, quality, settings, or wrong stream.\n5. stranger_would_share_it: true ONLY if a stranger scrolling Reels would genuinely laugh, gasp, or share this with a friend.",
                 clip.title, full_text
             )
         }),
@@ -1575,9 +1612,9 @@ fn review_selected_clip(
         .post(&url)
         .set("Content-Type", "application/json")
         .send_json(body)
-        .ok()?
+        .map_err(|e| format!("Final review request failed: {e}"))?
         .into_json()
-        .ok()?;
+        .map_err(|e| format!("Invalid final review response: {e}"))?;
     let raw = resp
         .get("choices")
         .and_then(Value::as_array)
@@ -1586,29 +1623,45 @@ fn review_selected_clip(
         .and_then(|m| m.get("content"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let verdict = parse_review_verdict(raw)?;
+    let verdict = parse_review_verdict(raw).ok_or("Incomplete final review")?;
+    for key in ["is_just_reaction_without_cause", "is_ordinary_shopping_or_menu_talk",
+                "is_stream_or_tech_talk", "stranger_would_share_it"] {
+        if !verdict[key].is_boolean() {
+            return Err(format!("Missing review field: {key}"));
+        }
+    }
 
     if verdict.get("is_just_reaction_without_cause").and_then(Value::as_bool) != Some(false) {
-        return None;
+        return Ok(None);
     }
     if verdict.get("is_ordinary_shopping_or_menu_talk").and_then(Value::as_bool) != Some(false) {
-        return None;
+        return Ok(None);
     }
     if verdict.get("is_stream_or_tech_talk").and_then(Value::as_bool) != Some(false) {
-        return None;
+        return Ok(None);
     }
     if verdict.get("stranger_would_share_it").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    let score = parse_score_1_to_10(verdict.get("final_score"))?;
-    if score < min_score {
-        return None;
+        return Ok(None);
     }
 
     let mut updated = clip.clone();
-    updated.ai_score = Some(score);
-    updated.hook_tags = vec![format!("Score {}/10", score), model_short_tag.to_string()];
-    Some(updated)
+    updated.ai_score = None;
+    updated.ai_reason = None;
+    updated.hook_tags = vec![model_short_tag.to_string()];
+    Ok(Some(updated))
+}
+
+fn retry_inference<T>(
+    cancel_token: Option<&Arc<CancellationToken>>,
+    request: impl Fn() -> Result<T, String>,
+) -> Result<T, String> {
+    request().or_else(|error| {
+        if is_cancelled(cancel_token) {
+            return Err("Cancelled by user".into());
+        }
+        AppLogger::warn(format!("Retrying local inference once: {error}"));
+        request()
+    })
 }
 
 /// Runs the two-pass transcript-only Gemma 4 clip selector directly in pure Rust using an
@@ -1620,7 +1673,8 @@ pub fn run_clip_selector<F>(
     language_mode: &str,
     ignore_other_language: bool,
     local_only: bool,
-    min_score: u8,
+    relook: bool,
+    _min_score: u8,
     exclude_ranges: &[(f64, f64)],
     cancel_token: Option<&Arc<CancellationToken>>,
     mut on_status: F,
@@ -1641,14 +1695,15 @@ where
             m
         }
     };
-    let min_score = min_score.clamp(1, 10);
     let clean_excludes: Vec<(f64, f64)> = exclude_ranges
         .iter()
         .copied()
         .filter(|(a, b)| a.is_finite() && b.is_finite() && b > a)
         .collect();
 
-    let windows = build_transcript_windows(segments, MAX_WINDOW_SECS, MAX_WINDOW_CHARS, OVERLAP_SECS);
+    // Reserve prompt and reply space, including for dense Hindi text.
+    let free_bytes = get_free_vram_bytes();
+    let mut windows = build_transcript_windows(segments, MAX_WINDOW_SECS, MAX_WINDOW_CHARS, OVERLAP_SECS);
     if windows.is_empty() {
         return Ok(ClipEvaluatorOutcome {
             clips: Vec::new(),
@@ -1660,7 +1715,6 @@ where
         });
     }
 
-    let free_bytes = get_free_vram_bytes();
     let free_gb = free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     if free_bytes < COMPACT_MIN_FREE_VRAM_BYTES {
         return Ok(ClipEvaluatorOutcome {
@@ -1670,7 +1724,7 @@ where
             elapsed_secs: round_n(t0.elapsed().as_secs_f64(), 1),
             skipped: true,
             reason: Some(format!(
-                "insufficient_vram: {:.2} GB free (< 3.40 GB required; GPU-only policy enabled)",
+                "insufficient_vram: {:.2} GB free (< 3.75 GiB required; GPU-only policy enabled)",
                 free_gb
             )),
         });
@@ -1701,7 +1755,7 @@ where
     let mut used_gb = 0.0_f64;
     let mut errors = Vec::new();
 
-    for cand in candidates {
+    'models: for cand in candidates {
         if is_cancelled(cancel_token) {
             return Err("Cancelled by user".to_string());
         }
@@ -1730,33 +1784,46 @@ where
             }
         };
 
-        let before_free = get_free_vram_bytes();
-        on_status(
-            8.0,
-            format!("Starting CUDA llama-server with {}...", cand.label),
-        );
-        AppLogger::info(format!("Starting CUDA llama-server with {}...", cand.label));
-
-        match LlamaServerGuard::start(&server_exe, &model_path, port, cancel_token) {
-            Ok(mut guard) => match guard.wait_for_health(90) {
-                Ok(()) => {
-                    let after_free = get_free_vram_bytes();
-                    used_gb = before_free.saturating_sub(after_free) as f64
-                        / (1024.0 * 1024.0 * 1024.0);
+        let is_primary = cand.repo_id == PRIMARY_REPO_ID;
+        let minimum = if is_primary { PRIMARY_MIN_FREE_VRAM_BYTES } else { COMPACT_MIN_FREE_VRAM_BYTES };
+        for context in context_options(get_free_vram_bytes(), is_primary) {
+            if is_cancelled(cancel_token) {
+                return Err("Cancelled by user".to_string());
+            }
+            let before_free = get_free_vram_bytes();
+            if before_free < minimum || !context_options(before_free, is_primary).any(|c| c == context) {
+                continue;
+            }
+            let message = format!("Starting {} with {context} tokens on CUDA...", cand.label);
+            on_status(8.0, message.clone());
+            AppLogger::info(message);
+            let mut guard = match LlamaServerGuard::start(&server_exe, &model_path, port, context, cancel_token) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    errors.push(format!("{}: {}", cand.label, e));
+                    break;
+                }
+            };
+            match guard.wait_for_health(90, before_free) {
+                Ok(peak) => {
+                    used_gb = peak as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let char_limit = transcript_char_limit(context);
+                    if char_limit != MAX_WINDOW_CHARS {
+                        windows = build_transcript_windows(segments, MAX_WINDOW_SECS, char_limit, OVERLAP_SECS);
+                    }
+                    AppLogger::info(format!("Gemma CUDA context: {context} tokens, peak startup VRAM {used_gb:.2} GiB"));
                     active_guard = Some(guard);
                     active_model = Some(cand);
-                    break;
+                    break 'models;
                 }
                 Err(e) => {
                     guard.stop();
                     if e == "Cancelled by user" {
                         return Err(e);
                     }
-                    errors.push(format!("{}: {}", cand.label, e));
+                    AppLogger::warn(format!("{} at {context} tokens: {e}", cand.label));
+                    errors.push(format!("{} at {context} tokens: {e}", cand.label));
                 }
-            },
-            Err(e) => {
-                errors.push(format!("{}: {}", cand.label, e));
             }
         }
     }
@@ -1780,7 +1847,7 @@ where
     };
 
     let port = guard.port;
-    let provider_label = format!("CUDA llama.cpp {} ({:.1} GB VRAM)", model.label, used_gb);
+    let provider_label = format!("CUDA llama.cpp {} ({:.1} GiB at startup)", model.label, used_gb);
     let total_win = windows.len();
     on_status(
         10.0,
@@ -1794,7 +1861,10 @@ where
         provider_label, total_win
     ));
 
-    let rulebook = load_selection_rulebook();
+    let mut rulebook = load_selection_rulebook();
+    if relook {
+        rulebook.push_str("\nRevisit overlooked sarcasm, callbacks, banter and sudden reversals. Read the setup before judging a reaction. Keep the same quality bar.");
+    }
     let pass1_agent = build_http_agent(180);
     let mut raw_picks: Vec<ClipCandidate> = Vec::new();
     let mut pick_counter = 0usize;
@@ -1818,27 +1888,19 @@ where
             ),
         );
 
-        let picks = match select_clips_in_window(
-            &pass1_agent,
-            port,
-            win,
-            &lang_mode,
-            ignore_other_language,
-            &clean_excludes,
-            &rulebook,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                if is_cancelled(cancel_token) {
-                    guard.stop();
-                    return Err("Cancelled by user".to_string());
-                }
-                guard.stop();
-                return Err(format!("Highlight selector error: {}", e));
-            }
-        };
+        // Fully covered windows cannot contain a new, non-overlapping selection.
+        if clean_excludes.iter().any(|&(start, end)| {
+            start <= win[0].start && end >= win[win.len() - 1].end
+        }) {
+            continue;
+        }
+        let select = || select_clips_in_window(
+            &pass1_agent, port, win, &lang_mode, ignore_other_language, &clean_excludes, &rulebook,
+        );
+        let picks = retry_inference(cancel_token, select)
+            .map_err(|e| format!("Highlight scan failed at {w_start}: {e}"))?;
 
-        for pick in picks.iter().take(2) {
+        for pick in picks.iter().take(5) {
             if let Some(built) = build_llm_clip(
                 pick,
                 win,
@@ -1846,7 +1908,6 @@ where
                 total_duration,
                 &lang_mode,
                 ignore_other_language,
-                min_score,
                 pick_counter,
                 model.short_tag,
             ) {
@@ -1880,15 +1941,15 @@ where
                 (pct * 10.0).round() / 10.0,
                 format!("Final editor review {}/{}...", r_idx + 1, merged_len),
             );
-            if let Some(approved) = review_selected_clip(
+            let review = || review_selected_clip(
                 &pass2_agent,
                 port,
                 cand,
                 segments,
                 &rulebook,
-                min_score,
                 model.short_tag,
-            ) {
+            );
+            if let Some(approved) = retry_inference(cancel_token, review)? {
                 final_clips.push(approved);
             }
         }
@@ -2031,21 +2092,20 @@ mod tests {
             "category": "shareable_highlight",
             "detected_lang": "english",
             "worth_sharing": true,
-            "score": 8,
-            "title": "Clean Joke Punchline",
-            "reason": "Self-contained joke with clear payoff"
+            "title": "Clean Joke Punchline"
         });
 
-        let clip = build_llm_clip(&valid_pick, &win, &segs, 60.0, "en", true, 7, 3, "Gemma 4 E4B")
+        let clip = build_llm_clip(&valid_pick, &win, &segs, 60.0, "en", true, 3, "Gemma 4 E4B")
             .expect("valid pick should produce a clip");
         // Snaps exactly to overlapping lines [10, 18], zero artificial padding.
         assert_eq!(clip.start_sec, 10.0);
         assert_eq!(clip.end_sec, 18.0);
         assert_eq!(clip.duration_sec, 8.0);
-        assert_eq!(clip.ai_score, Some(8));
+        assert_eq!(clip.ai_score, None);
+        assert_eq!(clip.ai_reason, None);
         assert_eq!(clip.id, "llm-10000-18000-3");
         assert_eq!(clip.peak_energy, 0.0);
-        assert_eq!(clip.hook_tags, vec!["Score 8/10", "Gemma 4 E4B"]);
+        assert_eq!(clip.hook_tags, vec!["Gemma 4 E4B"]);
 
         // Gate rejections
         for (field, bad_val) in [
@@ -2054,13 +2114,12 @@ mod tests {
             ("makes_sense_alone", json!(false)),
             ("category", json!("stream_tech_or_settings")),
             ("worth_sharing", json!(false)),
-            ("score", json!(6)),
             ("detected_lang", json!("hindi")),
         ] {
             let mut mutated = valid_pick.clone();
             mutated[field] = bad_val;
             assert!(
-                build_llm_clip(&mutated, &win, &segs, 60.0, "en", true, 7, 0, "Gemma 4 E4B")
+                build_llm_clip(&mutated, &win, &segs, 60.0, "en", true, 0, "Gemma 4 E4B")
                     .is_none(),
                 "expected rejection for {} override",
                 field
@@ -2071,14 +2130,14 @@ mod tests {
         let mut other_lang = valid_pick.clone();
         other_lang["detected_lang"] = json!("hindi");
         assert!(
-            build_llm_clip(&other_lang, &win, &segs, 60.0, "en", false, 7, 0, "Gemma 4 E4B")
+            build_llm_clip(&other_lang, &win, &segs, 60.0, "en", false, 0, "Gemma 4 E4B")
                 .is_some()
         );
 
         // Fallback title when title too short
         let mut short_title = valid_pick;
         short_title["title"] = json!("x");
-        let c2 = build_llm_clip(&short_title, &win, &segs, 60.0, "en", true, 7, 0, "Gemma 4 E4B")
+        let c2 = build_llm_clip(&short_title, &win, &segs, 60.0, "en", true, 0, "Gemma 4 E4B")
             .unwrap();
         assert_eq!(c2.title, "Setup joke line here Punchline lands");
     }
@@ -2090,7 +2149,7 @@ mod tests {
             mk_seg(2, 24.0, 34.0, "continuation of funny moment", Some(true)),
             mk_seg(3, 100.0, 115.0, "separate later highlight", Some(true)),
         ];
-        let mk_cand = |id: &str, s: f64, e: f64, score: u8, title: &str| ClipCandidate {
+        let mk_cand = |id: &str, s: f64, e: f64, title: &str| ClipCandidate {
             id: id.to_string(),
             title: title.to_string(),
             peak_energy: 0.0,
@@ -2099,25 +2158,25 @@ mod tests {
             end_sec: e,
             duration_sec: e - s,
             preview_text: title.to_string(),
-            hook_tags: vec![format!("Score {}/10", score)],
-            ai_score: Some(score),
+            hook_tags: vec!["Gemma 4 E4B".to_string()],
+            ai_score: None,
             ai_reason: None,
         };
 
         let cands = vec![
-            mk_cand("a", 10.0, 20.0, 7, "Lower overlap"),
-            mk_cand("b", 12.0, 20.0, 9, "Higher overlap"),
-            mk_cand("c", 24.0, 34.0, 8, "Continuation"), // gap 4s <= 8s
-            mk_cand("d", 100.0, 115.0, 7, "Separate"),   // gap 66s > 8s
+            mk_cand("a", 12.0, 20.0, "Shorter overlap"),
+            mk_cand("b", 10.0, 20.0, "Longer overlap"),
+            mk_cand("c", 24.0, 34.0, "Continuation"), // gap 4s <= 8s
+            mk_cand("d", 100.0, 115.0, "Separate"),   // gap 66s > 8s
         ];
 
         let merged = merge_and_dedupe_clips(cands, &segs, 8.0, 120.0, 0.4);
         assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].start_sec, 12.0);
+        assert_eq!(merged[0].start_sec, 10.0);
         assert_eq!(merged[0].end_sec, 34.0);
-        assert_eq!(merged[0].title, "Higher overlap");
-        assert_eq!(merged[0].ai_score, Some(9));
-        assert_eq!(merged[0].id, "llm-12000-34000");
+        assert_eq!(merged[0].title, "Longer overlap");
+        assert_eq!(merged[0].ai_score, None);
+        assert_eq!(merged[0].id, "llm-10000-34000");
         assert_eq!(merged[1].start_sec, 100.0);
     }
 
@@ -2207,22 +2266,46 @@ mod tests {
     }
 
     #[test]
+    fn test_context_options_respect_memory_and_model() {
+        assert_eq!(context_options(6800 * MIB, true).next(), Some(90112));
+        assert_eq!(context_options(6700 * MIB, true).next(), Some(81920));
+        assert_eq!(context_options(6400 * MIB, true).next(), Some(65536));
+        assert_eq!(context_options(5632 * MIB, true).next(), Some(8192));
+        assert_eq!(context_options(7000 * MIB, false).next(), Some(16384));
+        assert!(transcript_char_limit(90112) > transcript_char_limit(16384));
+    }
+
+    #[test]
+    fn test_window_coverage_and_pause_boundary() {
+        let segments: Vec<_> = (0..24).map(|i| {
+            let start = i as f64 + if i >= 9 { 6.0 } else { 0.0 };
+            mk_seg(i, start, start + 1.0, "line", None)
+        }).collect();
+        let windows = build_transcript_windows(&segments, 100.0, 220, 60.0);
+        assert_eq!(windows[0].len(), 9);
+        assert_eq!(windows[1][0].start, 15.0);
+        for seg in segments {
+            assert!(windows.iter().flatten().any(|item| item.start == seg.start));
+        }
+    }
+
+    #[test]
     fn test_schema_required_fields_parity() {
         let sel = clip_selection_schema();
         let req = sel["properties"]["clips"]["items"]["required"]
             .as_array()
             .unwrap();
-        assert_eq!(req.len(), 12);
+        assert_eq!(req.len(), 10);
 
         let rev = review_schema();
         let rev_req = rev["required"].as_array().unwrap();
-        assert_eq!(rev_req.len(), 6);
+        assert_eq!(rev_req.len(), 5);
     }
 
     #[test]
     #[ignore]
     fn live_smoke_test_from_env() {
-        let path = match std::env::var("YTTCLIPER_TEST_TRANSCRIPT_JSON") {
+        let path = match std::env::var("CLIPDIVE_TEST_TRANSCRIPT_JSON") {
             Ok(p) if !p.is_empty() => p,
             _ => return,
         };
@@ -2237,6 +2320,7 @@ mod tests {
             "hinglish",
             true,
             true,
+            false,
             7,
             &[],
             None,
@@ -2249,8 +2333,8 @@ mod tests {
         );
         for c in &outcome.clips {
             eprintln!(
-                "  CLIP: [{:.1}-{:.1}s] score={:?} title={} | {:?}",
-                c.start_sec, c.end_sec, c.ai_score, c.title, c.ai_reason
+                "  CLIP: [{:.1}-{:.1}s] title={}",
+                c.start_sec, c.end_sec, c.title
             );
         }
         assert!(
