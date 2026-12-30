@@ -76,9 +76,7 @@ Choose Lime or Dark Mode, switch between top and side navigation, and check for 
 
 ## License
 
-ClipDive is available under the [MIT License](LICENSE). Copyright © 2026 Mr Rust.
-
-You can use, modify, distribute, and sell copies of ClipDive. Include the copyright and permission notices in all copies or substantial portions of the software. Third-party tools, models, and fonts retain their own licenses.
+ClipDive is licensed under the [MIT License](LICENSE).
 
 <details>
 <summary><b>Third-party credits and model licenses</b></summary>
