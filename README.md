@@ -6,7 +6,7 @@
 
 **Find the best moments in hours of footage. Turn them into clips in minutes.**
 
-[![Windows releases](https://img.shields.io/badge/Windows_Releases-B7F34A?style=for-the-badge&logo=github&logoColor=101110)](https://github.com/MrRuster/Ai-Youtube-Clipper/releases)
+[![Windows releases](https://img.shields.io/badge/Windows_Releases-B7F34A?style=for-the-badge&logo=github&logoColor=101110)](https://github.com/MrRuster/ClipDive/releases)
 ![Version 0.7.0](https://img.shields.io/badge/version-0.7.0-B7F34A?style=for-the-badge&labelColor=171819)
 [![MIT License](https://img.shields.io/badge/license-MIT-B7F34A?style=for-the-badge&labelColor=171819)](LICENSE)
 
