@@ -35,6 +35,14 @@
     "active": true,
     "targets": ["nsis"],
     "licenseFile": "../LICENSE",
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "icons/setup-header.bmp",
+        "sidebarImage": "icons/setup-sidebar.bmp"
+      }
+    },
     "resources": [
       "../workers/*.py",
       "../workers/*.md",
