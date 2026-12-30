@@ -38,3 +38,14 @@ Thumbs.db
 /.gemini/
 /.antigravity/
 for gemini.txt
+/ChatGPT chat logs.txt
+/Gemini chat history.txt
+
+# Local credentials and signing keys
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+*.pem
