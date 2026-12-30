@@ -16,7 +16,7 @@ Runs sequentially after Whisper unloads:
 import os
 
 os.environ["ORT_DISABLE_TELEMETRY"] = "1"
-os.environ["OMP_NUM_THREADS"] = "4"
+os.environ.setdefault("OMP_NUM_THREADS", "2")
 
 import argparse
 from datetime import datetime, timezone
@@ -133,9 +133,10 @@ def create_ort_session(model_path: str):
         runtime = os.path.join(data_dir, "speaker_gpu")
         if os.path.isdir(runtime):
             sys.path.insert(0, runtime)
-            cudnn = os.path.join(runtime, "nvidia", "cudnn", "bin")
-            if os.path.isdir(cudnn):
-                os.environ["PATH"] = cudnn + os.pathsep + os.environ.get("PATH", "")
+            for component in ("cudnn", "cufft"):
+                folder = os.path.join(runtime, "nvidia", component, "bin")
+                if os.path.isdir(folder):
+                    os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
     import onnxruntime as ort
 
     available = ort.get_available_providers()
@@ -147,6 +148,8 @@ def create_ort_session(model_path: str):
                 {
                     "gpu_mem_limit": str(400 * 1024 * 1024),
                     "arena_extend_strategy": "kSameAsRequested",
+                    "cudnn_conv_algo_search": "HEURISTIC",
+                    "prefer_nhwc": "1",
                 },
             ),
         ])
@@ -155,7 +158,9 @@ def create_ort_session(model_path: str):
 
     opts = ort.SessionOptions()
     opts.log_severity_level = 3
-    opts.intra_op_num_threads = max(1, min(4, os.cpu_count() or 2))
+    opts.intra_op_num_threads = 2
+    opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
     opts.inter_op_num_threads = 1
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
@@ -327,6 +332,7 @@ class AudioWindowReader:
         self.container = None
         self.stream = None
         self.resampler = None
+        self._resampler_key = None
         self.is_stereo = True
         self._init_pyav()
 
@@ -349,6 +355,7 @@ class AudioWindowReader:
                 layout="stereo",
                 rate=SAMPLE_RATE,
             )
+            self._resampler_key = None
         except Exception:
             self.close()
 
@@ -361,6 +368,7 @@ class AudioWindowReader:
             self.container = None
             self.stream = None
             self.resampler = None
+            self._resampler_key = None
 
     def read_window(self, start_sec: float, duration_sec: float) -> np.ndarray:
         """Returns float32 array of shape (2, N) at 16 kHz."""
@@ -368,11 +376,12 @@ class AudioWindowReader:
         duration_sec = max(0.2, min(MAX_DECODE_SEC, duration_sec))
         target_samples = int(duration_sec * SAMPLE_RATE)
 
-        if self.container is not None and self.stream is not None and self.resampler is not None:
+        if self.container is not None and self.stream is not None:
             try:
                 return self._read_pyav(start_sec, duration_sec, target_samples)
             except Exception:
-                pass
+                self.resampler = None
+                self._resampler_key = None
 
         return self._read_ffmpeg(start_sec, duration_sec)
 
@@ -381,11 +390,6 @@ class AudioWindowReader:
 
         seek_pts = int(max(0.0, start_sec - 0.15) / float(self.stream.time_base))
         self.container.seek(seek_pts, stream=self.stream, backward=True, any_frame=False)
-        self.resampler = av.audio.resampler.AudioResampler(
-            format="fltp",
-            layout="stereo",
-            rate=SAMPLE_RATE,
-        )
 
         chunks: list[np.ndarray] = []
         collected = 0
@@ -398,6 +402,20 @@ class AudioWindowReader:
             if f_pts > end_sec + 0.05 and collected >= target_samples:
                 break
 
+            frame_key = (
+                getattr(frame.format, "name", None),
+                getattr(frame.layout, "name", None),
+                frame.sample_rate,
+            )
+            if self.resampler is None or (
+                self._resampler_key is not None and frame_key != self._resampler_key
+            ):
+                self.resampler = av.audio.resampler.AudioResampler(
+                    format="fltp",
+                    layout="stereo",
+                    rate=SAMPLE_RATE,
+                )
+            self._resampler_key = frame_key
             resampled_frames = self.resampler.resample(frame)
             if not isinstance(resampled_frames, list):
                 resampled_frames = [resampled_frames]
@@ -482,17 +500,73 @@ def l2_normalize(vec: np.ndarray) -> np.ndarray:
     return (vec / norm).astype(np.float32)
 
 
-def extract_embedding(session, input_name: str, mono_audio: np.ndarray) -> np.ndarray:
-    """Runs WeSpeaker ONNX inference on one voiced window and returns an L2-normalized embedding."""
+def _compute_embed_fbank(mono_audio: np.ndarray) -> np.ndarray:
     min_samples = int(MIN_EMBED_SEC * SAMPLE_RATE)
     if mono_audio.size < min_samples:
         repeats = int(math.ceil(min_samples / max(1, mono_audio.size)))
         mono_audio = np.tile(mono_audio, repeats)[:min_samples]
+    return compute_kaldi_fbank_np(mono_audio, SAMPLE_RATE)[0]  # (T, 80)
 
-    feats = compute_kaldi_fbank_np(mono_audio, SAMPLE_RATE)
+
+def extract_embedding(session, input_name: str, mono_audio: np.ndarray) -> np.ndarray:
+    """Runs WeSpeaker ONNX inference on one voiced window and returns an L2-normalized embedding."""
+    feats = _compute_embed_fbank(mono_audio)[None, :, :]
     outputs = session.run(None, {input_name: feats})
     emb = np.asarray(outputs[0], dtype=np.float32).reshape(-1)
     return l2_normalize(emb)
+
+
+def extract_embeddings_batched(
+    session,
+    input_name: str,
+    fbanks: list[np.ndarray],
+    batch_size: int = 16,
+) -> list[np.ndarray | None]:
+    """Buckets variable-length (T, 80) features into fixed shapes and runs batched ONNX inference.
+
+    Falls back to single-item inference if a model does not accept dynamic batching.
+    """
+    out: list[np.ndarray | None] = [None] * len(fbanks)
+    if not fbanks:
+        return out
+
+    # Fixed frame buckets avoid repeated cuDNN shape changes and limit padding waste.
+    buckets: dict[int, list[int]] = {}
+    for idx, fb in enumerate(fbanks):
+        t = fb.shape[0]
+        if t <= 128:
+            key = 128
+        elif t <= 200:
+            key = 200
+        else:
+            key = ((t + 63) // 64) * 64
+        buckets.setdefault(key, []).append(idx)
+
+    for target_t, idxs in buckets.items():
+        for start in range(0, len(idxs), batch_size):
+            chunk = idxs[start : start + batch_size]
+            batch = np.zeros((len(chunk), target_t, 80), dtype=np.float32)
+            for b_i, seg_i in enumerate(chunk):
+                fb = fbanks[seg_i]
+                t_len = min(fb.shape[0], target_t)
+                batch[b_i, :t_len, :] = fb[:t_len, :]
+            try:
+                outputs = session.run(None, {input_name: batch})
+                embs = np.asarray(outputs[0], dtype=np.float32)
+                if embs.ndim == 1 and len(chunk) == 1:
+                    out[chunk[0]] = l2_normalize(embs)
+                else:
+                    for b_i, seg_i in enumerate(chunk):
+                        out[seg_i] = l2_normalize(embs[b_i].reshape(-1))
+            except Exception:
+                # Fallback for models with static batch=1
+                for seg_i in chunk:
+                    try:
+                        single = session.run(None, {input_name: fbanks[seg_i][None, :, :]})
+                        out[seg_i] = l2_normalize(np.asarray(single[0], dtype=np.float32).reshape(-1))
+                    except Exception:
+                        out[seg_i] = None
+    return out
 
 
 def cluster_and_lock_streamer(
@@ -717,6 +791,9 @@ def analyze_speaker_voiceprints(
     times: list[float] = [0.0] * len(segments)
 
     try:
+        pending_indices: list[int] = []
+        pending_fbanks: list[np.ndarray] = []
+
         for i, seg in enumerate(segments):
             s_sec = float(seg.get("start") or 0.0)
             e_sec = float(seg.get("end") or s_sec)
@@ -741,9 +818,15 @@ def analyze_speaker_voiceprints(
             if session is not None and is_voiced:
                 mono_wav = 0.5 * (win[0] + win[1])
                 try:
-                    embeddings[i] = extract_embedding(session, input_name, mono_wav)
+                    pending_indices.append(i)
+                    pending_fbanks.append(_compute_embed_fbank(mono_wav))
                 except Exception:
                     embeddings[i] = None
+
+        if session is not None and pending_fbanks:
+            batched_embs = extract_embeddings_batched(session, input_name, pending_fbanks, batch_size=16)
+            for seg_i, emb in zip(pending_indices, batched_embs):
+                embeddings[seg_i] = emb
 
         voiced_mono = [mono_scores[i] for i, v in enumerate(voiced_flags) if v]
         is_stereo_separated = (

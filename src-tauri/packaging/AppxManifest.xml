@@ -4,10 +4,10 @@
          xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
          IgnorableNamespaces="uap uap10 rescap">
-  <Identity Name="MrRust.ClipDive" Publisher="CN=Mr Rust" Version="0.7.0.0" ProcessorArchitecture="neutral"/>
+  <Identity Name="MRUSTER.ClipDive" Publisher="CN=MRUSTER" Version="0.7.0.0" ProcessorArchitecture="neutral"/>
   <Properties>
     <DisplayName>ClipDive</DisplayName>
-    <PublisherDisplayName>Mr Rust</PublisherDisplayName>
+    <PublisherDisplayName>MRRUSTER</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
     <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
   </Properties>

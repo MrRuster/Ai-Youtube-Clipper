@@ -1290,32 +1290,38 @@ sys.exit(1)
         let info_json_path = session_cache_dir.join("audio.info.json");
         let target_url = url_or_path.trim().to_string();
 
-        // Single-pass yt-dlp native download with --write-info-json so we avoid a slow double extraction.
-        // Native yt-dlp with --http-chunk-size 10M avoids YouTube throttling & 403 errors triggered by
-        // small 1 MB splits and aggressive multi-connection aria2c scraping.
-        let build_audio_cmd = |use_chunk_size: bool| -> Command {
+        // Turn eligible direct YouTube audio into native DASH fragments. Keep the
+        // same audio format and retry using ordinary HTTP if a CDN rejects ranges.
+        let build_audio_cmd = |fragmented: bool| -> Command {
             let (mut cmd, _) = ytdlp_command();
             cmd.args(YTDLP_PROGRESS_ARGS);
             cmd.args([
-                "-f", "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
+                // Prefer speech-transparent Opus (~70 kbps, ~46% smaller than 132 kbps m4a) with safe fallbacks.
+                "-f", "bestaudio[acodec^=opus][abr<=80]/bestaudio[acodec^=opus]/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
                 "--no-playlist",
                 "--no-warnings",
                 "--write-info-json",
-                "--concurrent-fragments", "8",
-                "--retries", "5",
-                "--fragment-retries", "5",
+                "--buffer-size", "256K",
+                "--throttled-rate", "100K",
+                "--abort-on-unavailable-fragments",
+                "--retries", if fragmented { "2" } else { "5" },
+                "--fragment-retries", if fragmented { "2" } else { "5" },
                 "--file-access-retries", "3",
                 "--retry-sleep", "http:exp=1:5",
+                "--retry-sleep", "fragment:exp=1:10",
             ]);
-            if use_chunk_size {
-                cmd.args(["--http-chunk-size", "10M"]);
+            if fragmented {
+                cmd.args(["--extractor-args", "youtube:formats=dashy", "--concurrent-fragments", "4"]);
+            } else {
+                // A partial DASH file must never be resumed as a plain HTTP file.
+                cmd.args(["--no-continue", "--http-chunk-size", "10M"]);
             }
             cmd.arg("-o").arg(&output_template).arg(&target_url);
             cmd
         };
 
-        let run_audio_download = |use_chunk_size: bool| -> Result<Output, String> {
-            let dl_cmd = build_audio_cmd(use_chunk_size);
+        let run_audio_download = |fragmented: bool| -> Result<Output, String> {
+            let dl_cmd = build_audio_cmd(fragmented);
             let live_title = Arc::new(std::sync::Mutex::new(String::from("Livestream Audio")));
             let info_loaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let info_path_cb = info_json_path.clone();
@@ -1356,7 +1362,7 @@ sys.exit(1)
             )
         };
 
-        AppLogger::info("Downloading native audio with yt-dlp (--http-chunk-size 10M, single-pass metadata).");
+        AppLogger::info("Downloading audio with up to four native fragments and single-pass metadata.");
         let mut dl_output = match run_audio_download(true) {
             Ok(out) => out,
             Err(e) => {
@@ -1366,19 +1372,12 @@ sys.exit(1)
         };
 
         if !dl_output.status.success() && !cancel_token.is_cancelled() {
-            let stderr_first = String::from_utf8_lossy(&dl_output.stderr);
-            let lower = stderr_first.to_ascii_lowercase();
-            if lower.contains("403") || lower.contains("http error") || lower.contains("unable to download") {
-                AppLogger::warn("Primary chunked yt-dlp download failed; retrying with default native HTTP transfer...");
-                progress_cb(0.0, "Retrying audio download...".to_string());
-                match run_audio_download(false) {
-                    Ok(out) => dl_output = out,
-                    Err(e) => {
-                        emit_failure("Media Download", &e);
-                        return Err(e);
-                    }
-                }
-            }
+            AppLogger::warn("Fragment download failed. Retrying with native HTTP...");
+            progress_cb(0.0, "Retrying audio download...".to_string());
+            dl_output = run_audio_download(false).map_err(|e| {
+                emit_failure("Media Download", &e);
+                e
+            })?;
         }
 
         if !dl_output.status.success() {

@@ -349,59 +349,61 @@ impl AudioDspAnalyzer {
         Self
     }
 
-    /// Detects hype audio peaks purely in Rust FIRST (stereo mid/side RMS + 300-3400 Hz speech-band FFT,
-    /// zero Python/PyTorch startup latency). Automatically falls back to mono RMS if FFmpeg fails to decode
-    /// stereo, and keeps `workers/peak_analyzer.py` only as a last-resort fallback if both Rust paths fail.
-    pub fn detect_excitement_peaks<F>(
+    /// Overlap the existing streaming audio scan with Whisper. Only the native
+    /// decoder runs concurrently. The optional CUDA fallback waits for Whisper.
+    pub fn during_transcription<T>(
         &self,
-        audio_path: &Path,
-        cancel_token: &Arc<CancellationToken>,
-        progress_callback: F,
-    ) -> Result<Vec<AudioPeak>, String>
-    where
-        F: Fn(f32, String) + Send + Sync + 'static,
-    {
-        if cancel_token.is_cancelled() {
-            return Err("Cancelled by user".to_string());
+        audio: &Path,
+        token: &Arc<CancellationToken>,
+        cached: Vec<AudioPeak>,
+        transcribe: impl FnOnce() -> Result<T, String>,
+    ) -> Result<(T, f64, Vec<AudioPeak>, f64), String> {
+        use std::time::Instant;
+        if token.is_cancelled() {
+            return Err("Cancelled by user".into());
+        }
+        if !cached.is_empty() {
+            let start = Instant::now();
+            return Ok((transcribe()?, start.elapsed().as_secs_f64(), cached, 0.0));
         }
 
-        // 1. Primary: pure-Rust stereo mid/side RMS + 300-3400 Hz Hann-windowed FFT.
-        match self.run_rust_stereo_peaks(audio_path, cancel_token, &progress_callback) {
-            Ok(peaks) => return Ok(peaks),
-            Err(err) => {
-                if cancel_token.is_cancelled() {
-                    return Err("Cancelled by user".to_string());
-                }
-                AppLogger::warn(format!(
-                    "Pure-Rust stereo FFT peak detection failed, falling back to mono RMS: {}",
-                    err
-                ));
-            }
+        let scan_token = token.peak_scan_token();
+        let silent = |_: f32, _: String| {};
+        let (transcript, speech_secs, scan, mut scan_secs) = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let start = Instant::now();
+                let peaks = self.run_rust_stereo_peaks(audio, &scan_token, &silent)
+                    .or_else(|err| {
+                        if scan_token.is_cancelled() { return Err(err); }
+                        AppLogger::warn(format!("Stereo peak scan failed, using mono: {err}"));
+                        self.run_rust_mono_peaks(audio, &scan_token, &silent)
+                    });
+                (peaks, start.elapsed().as_secs_f64())
+            });
+            let start = Instant::now();
+            let speech = transcribe();
+            let speech_secs = start.elapsed().as_secs_f64();
+            if speech.is_err() { scan_token.cancel(); }
+            let (peaks, scan_secs) = worker.join().map_err(|_| "Audio scan failed".to_string())?;
+            Ok::<_, String>((speech?, speech_secs, peaks, scan_secs))
+        })?;
+        if token.is_cancelled() {
+            return Err("Cancelled by user".into());
         }
-
-        // 2. Fallback: pure-Rust mono RMS.
-        match self.run_rust_mono_peaks(audio_path, cancel_token, &progress_callback) {
-            Ok(peaks) => return Ok(peaks),
+        let peaks = match scan {
+            Ok(peaks) => peaks,
             Err(err) => {
-                if cancel_token.is_cancelled() {
-                    return Err("Cancelled by user".to_string());
-                }
-                AppLogger::warn(format!(
-                    "Pure-Rust mono RMS peak detection failed: {}",
-                    err
-                ));
-                let peak_script = resolve_peak_analyzer_script();
-                if peak_script.exists() {
-                    return self.run_python_cuda_peaks(
-                        &peak_script,
-                        audio_path,
-                        cancel_token,
-                        &progress_callback,
-                    );
-                }
-                Err(err)
+                let script = resolve_peak_analyzer_script();
+                if !script.exists() { return Err(err); }
+                AppLogger::warn(format!("Native peak scan failed, using GPU fallback: {err}"));
+                let start = Instant::now();
+                let peaks = self.run_python_cuda_peaks(&script, audio, token, &silent)?;
+                scan_secs += start.elapsed().as_secs_f64();
+                peaks
             }
-        }
+        };
+        AppLogger::info(format!("Audio scan: {scan_secs:.1}s, {} peaks (overlaps transcription)", peaks.len()));
+        Ok((transcript, speech_secs, peaks, scan_secs))
     }
 
     fn run_rust_stereo_peaks<F>(
@@ -415,19 +417,19 @@ impl AudioDspAnalyzer {
     {
         progress_callback(
             10.0,
-            "Decoding stereo 16 kHz PCM stream (FFmpeg -threads 2)...".to_string(),
+            "Decoding stereo 16 kHz PCM stream (FFmpeg -threads 1)...".to_string(),
         );
         AppLogger::emit_cmd_line(
             "CMD",
             "info",
             format!(
-                "ffmpeg -v quiet -threads 2 -i \"{}\" -vn -ac 2 -ar 16000 -f s16le pipe:1",
+                "ffmpeg -v quiet -threads 1 -i \"{}\" -vn -ac 2 -ar 16000 -f s16le pipe:1",
                 audio_path.display()
             ),
         );
 
         let mut cmd = ffmpeg_command();
-        cmd.args(["-v", "quiet", "-threads", "2", "-i"])
+        cmd.args(["-v", "quiet", "-threads", "1", "-i"])
             .arg(audio_path)
             .args(["-vn", "-ac", "2", "-ar", "16000", "-f", "s16le", "pipe:1"])
             .stdout(Stdio::piped())
@@ -557,19 +559,19 @@ impl AudioDspAnalyzer {
     {
         progress_callback(
             10.0,
-            "Decoding mono 16 kHz PCM stream (FFmpeg -threads 2)...".to_string(),
+            "Decoding mono 16 kHz PCM stream (FFmpeg -threads 1)...".to_string(),
         );
         AppLogger::emit_cmd_line(
             "CMD",
             "info",
             format!(
-                "ffmpeg -v quiet -threads 2 -i \"{}\" -vn -ac 1 -ar 16000 -f s16le pipe:1",
+                "ffmpeg -v quiet -threads 1 -i \"{}\" -vn -ac 1 -ar 16000 -f s16le pipe:1",
                 audio_path.display()
             ),
         );
 
         let mut cmd = ffmpeg_command();
-        cmd.args(["-v", "quiet", "-threads", "2", "-i"])
+        cmd.args(["-v", "quiet", "-threads", "1", "-i"])
             .arg(audio_path)
             .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"])
             .stdout(Stdio::piped())

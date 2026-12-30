@@ -30,14 +30,14 @@ use crate::models::{apply_low_priority_no_window, CancellationToken, ClipCandida
 
 pub const PRIMARY_REPO_ID: &str = "unsloth/gemma-4-E4B-it-GGUF";
 pub const PRIMARY_FILENAME: &str = "gemma-4-E4B-it-Q4_K_M.gguf";
-/// Leave room for GPU-resident embedding tables and the attention cache.
-/// 5.5 GiB minimum free VRAM for Gemma 4 E4B Q4_K_M.
-pub const PRIMARY_MIN_FREE_VRAM_BYTES: u64 = 5632 * 1024 * 1024;
+/// Leave room for decoder layers and the attention cache.
+/// Embedding lookup tables stay in host RAM on <= 8-10 GB GPUs (`hw_profile`).
+pub const PRIMARY_MIN_FREE_VRAM_BYTES: u64 = 4_500_000_000;
 
 pub const COMPACT_REPO_ID: &str = "unsloth/gemma-4-E2B-it-GGUF";
 pub const COMPACT_FILENAME: &str = "gemma-4-E2B-it-Q4_K_M.gguf";
-/// 3.75 GiB minimum free VRAM for Gemma 4 E2B Q4_K_M.
-pub const COMPACT_MIN_FREE_VRAM_BYTES: u64 = 3840 * 1024 * 1024;
+/// Minimum free VRAM for Gemma 4 E2B Q4_K_M with lookup tables in host RAM.
+pub const COMPACT_MIN_FREE_VRAM_BYTES: u64 = 2_800_000_000;
 
 const LLAMA_RELEASES_API: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10";
@@ -46,27 +46,23 @@ const CUDART_ZIP_NAME: &str = "cudart-llama-bin-win-cuda-12.4-x64.zip";
 
 #[allow(dead_code)]
 pub const DEFAULT_MIN_SCORE: u8 = 7;
-pub const MAX_WINDOW_SECS: f64 = 900.0;
+pub const MAX_WINDOW_SECS: f64 = 3600.0;
 pub const MAX_WINDOW_CHARS: usize = 11000;
-// Decimal GB. Leave space for transient CUDA allocations and desktop activity.
-const GEMMA_VRAM_LIMIT: u64 = 7_000_000_000;
-const MIB: u64 = 1024 * 1024;
-
-fn context_options(free: u64, primary: bool) -> impl Iterator<Item = usize> {
-    // Minimum free memory includes headroom above the measured E4B allocation.
-    [(90112, 6800), (81920, 6650), (65536, 6400), (32768, 6100), (16384, 5800), (8192, 0)]
-        .into_iter()
-        .filter(move |&(tokens, minimum_mib)| {
-            free >= minimum_mib * MIB && (primary || tokens <= 16384)
-        })
-        .map(|(tokens, _)| tokens)
+const REVIEW_BATCH_SIZE: usize = 8;
+const REVIEW_BATCH_MAX_CHARS: usize = 8000;
+// A transcript window plus instructions and output fits in 16K (`f16` KV needs extra headroom).
+fn context_options(available: u64, primary: bool, kv_type: &str) -> impl Iterator<Item = usize> {
+    let minimum = if primary { PRIMARY_MIN_FREE_VRAM_BYTES } else { COMPACT_MIN_FREE_VRAM_BYTES };
+    let extra_16k = if kv_type == "f16" { 350_000_000 } else { 135_000_000 };
+    [16384, 8192].into_iter().filter(move |&tokens| {
+        available >= minimum + if tokens == 16384 { extra_16k } else { 0 }
+    })
 }
 
 fn transcript_char_limit(context: usize) -> usize {
     match context {
         0..=8192 => 4500,
-        8193..=16384 => MAX_WINDOW_CHARS,
-        _ => 2 * MAX_WINDOW_CHARS,
+        _ => MAX_WINDOW_CHARS,
     }
 }
 pub const OVERLAP_SECS: f64 = 60.0;
@@ -109,8 +105,8 @@ fn clip_selection_schema() -> Value {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "start_sec": { "type": "number" },
-                        "end_sec": { "type": "number" },
+                        "start_line": { "type": "integer", "minimum": 1 },
+                        "end_line": { "type": "integer", "minimum": 1 },
                         "topic_summary": { "type": "string" },
                         "is_stream_tech_or_meta": { "type": "boolean" },
                         "is_minor_or_mundane": { "type": "boolean" },
@@ -134,8 +130,8 @@ fn clip_selection_schema() -> Value {
                         "title": { "type": "string" }
                     },
                     "required": [
-                        "start_sec",
-                        "end_sec",
+                        "start_line",
+                        "end_line",
                         "topic_summary",
                         "is_stream_tech_or_meta",
                         "is_minor_or_mundane",
@@ -175,6 +171,41 @@ fn review_schema() -> Value {
     })
 }
 
+fn batch_review_schema(count: usize) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "reviews": {
+                "type": "array",
+                "minItems": count,
+                "maxItems": count,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer", "minimum": 1, "maximum": count },
+                        "what_literally_happens": { "type": "string" },
+                        "is_just_reaction_without_cause": { "type": "boolean" },
+                        "is_ordinary_shopping_or_menu_talk": { "type": "boolean" },
+                        "is_stream_or_tech_talk": { "type": "boolean" },
+                        "stranger_would_share_it": { "type": "boolean" }
+                    },
+                    "required": [
+                        "id",
+                        "what_literally_happens",
+                        "is_just_reaction_without_cause",
+                        "is_ordinary_shopping_or_menu_talk",
+                        "is_stream_or_tech_talk",
+                        "stranger_would_share_it"
+                    ],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["reviews"],
+        "additionalProperties": false
+    })
+}
+
 fn build_http_agent(read_timeout_secs: u64) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(20))
@@ -187,29 +218,8 @@ fn is_cancelled(cancel_token: Option<&Arc<CancellationToken>>) -> bool {
     cancel_token.is_some_and(|t| t.is_cancelled())
 }
 
-fn parse_nvidia_free_vram_mib(stdout: &str) -> Option<u64> {
-    let first_line = stdout.lines().find(|l| !l.trim().is_empty())?;
-    let mib: u64 = first_line.trim().parse().ok()?;
-    Some(mib.saturating_mul(1024 * 1024))
-}
-
-pub fn get_free_vram_bytes() -> u64 {
-    let mut cmd = Command::new("nvidia-smi");
-    cmd.args([
-        "--query-gpu=memory.free",
-        "--format=csv,noheader,nounits",
-    ]);
-    apply_low_priority_no_window(&mut cmd);
-
-    if let Ok(output) = cmd.output() {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(bytes) = parse_nvidia_free_vram_mib(&stdout) {
-                return bytes;
-            }
-        }
-    }
-    0
+pub fn available_gpu_budget() -> u64 {
+    super::gpu_budget::memory().map_or(0, |stats| stats.available())
 }
 
 fn resolve_llama_dir() -> PathBuf {
@@ -274,7 +284,8 @@ fn has_cuda_runtime_sibling(server_exe: &Path) -> bool {
     }
     server_exe
         .parent()
-        .is_some_and(|p| p.join("ggml-cuda.dll").is_file())
+        .is_some_and(|p| p.join("ggml-cuda.dll").is_file()
+            && p.join("llama-server-impl.dll").is_file())
 }
 
 fn find_existing_llama_server(primary_dir: &Path) -> Option<PathBuf> {
@@ -293,6 +304,12 @@ fn find_existing_llama_server(primary_dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn cuda_runtime_dir() -> Option<PathBuf> {
+    let path = find_existing_llama_server(&resolve_llama_dir())?;
+    let dir = path.parent()?;
+    dir.join("cublas64_12.dll").is_file().then(|| dir.to_owned())
 }
 
 fn is_llama_cuda_asset_name(name: &str) -> bool {
@@ -400,6 +417,9 @@ where
     }
     drop(out);
 
+    if done == 0 || (total != 0 && total != done) {
+        return Err(format!("Incomplete download for {label} ({done}/{total} bytes)"));
+    }
     if dest_path.exists() {
         let _ = fs::remove_file(dest_path);
     }
@@ -666,6 +686,31 @@ where
     Ok(dest_path)
 }
 
+pub fn prepare_models() -> Result<(), String> {
+    let mut progress = |_: f32, status: String| println!("{status}");
+    let server = ensure_llama_server(false, None, &mut progress)?;
+    if !server.with_file_name("llama-server-impl.dll").is_file() {
+        return Err("The installed llama.cpp runtime is missing the ClipDive inference DLL.".into());
+    }
+    #[cfg(windows)]
+    {
+        let mut probe = server_command(&server)?;
+        apply_low_priority_no_window(&mut probe);
+        let out = probe.arg("--list-devices").output().map_err(|e| e.to_string())?;
+        if !out.status.success() || ![out.stdout, out.stderr].iter().any(|stream|
+            String::from_utf8_lossy(stream).contains("CUDA0:")) {
+            return Err("ClipDive could not start its CUDA worker. Check your NVIDIA driver.".into());
+        }
+    }
+    for (repo, filename) in [(PRIMARY_REPO_ID, PRIMARY_FILENAME), (COMPACT_REPO_ID, COMPACT_FILENAME)] {
+        let path = ensure_gguf_model(repo, filename, false, None, &mut progress)?;
+        let mut header = [0; 4];
+        File::open(path).and_then(|mut f| f.read_exact(&mut header)).map_err(|e| e.to_string())?;
+        if &header != b"GGUF" { return Err(format!("Invalid model file: {filename}")); }
+    }
+    Ok(())
+}
+
 fn pick_free_port() -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Failed to bind ephemeral loopback port: {}", e))?;
@@ -676,9 +721,65 @@ fn pick_free_port() -> Result<u16, String> {
     Ok(port)
 }
 
+// Recent Windows llama.cpp builds use a thin executable with one imported entry point.
+// Hosting it in a ClipDive child keeps the package identity and isolates CUDA teardown.
+fn server_command(server_exe: &Path) -> Result<Command, String> {
+    #[cfg(all(windows, not(test)))]
+    {
+        if !server_exe.with_file_name("llama-server-impl.dll").is_file() {
+            return Err("Missing ClipDive inference DLL. Run setup to repair the runtime.".into());
+        }
+        let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        cmd.arg("--clipdive-gemma");
+        Ok(cmd)
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        let mut cmd = Command::new(server_exe);
+        if let Some(parent) = server_exe.parent() { cmd.current_dir(parent); }
+        Ok(cmd)
+    }
+}
+
+#[cfg(windows)]
+pub fn run_gemma_worker() -> Result<(), String> {
+    use std::ffi::{CString, c_char};
+    use libloading::os::windows::Library;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+    };
+
+    let server = find_existing_llama_server(&resolve_llama_dir())
+        .ok_or("Missing ClipDive CUDA runtime")?;
+    let dir = server.parent().ok_or("Missing runtime folder")?.canonicalize()
+        .map_err(|e| e.to_string())?;
+    std::env::set_current_dir(&dir).map_err(|e| e.to_string())?;
+    let dll = dir.join("llama-server-impl.dll");
+    let mut args = std::iter::once(server.to_string_lossy().to_string())
+        .chain(std::env::args().skip(2))
+        .map(|s| CString::new(s).map(CString::into_bytes_with_nul))
+        .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    let mut argv: Vec<*mut c_char> = args.iter_mut().map(|s| s.as_mut_ptr().cast()).collect();
+    argv.push(std::ptr::null_mut());
+    type Main = unsafe extern "C" fn(i32, *mut *mut c_char) -> i32;
+    // SAFETY: exact x64 MSVC export for int llama_server(int, char **).
+    // Both mutable buffers and the module remain live for the entire call.
+    let result = unsafe {
+        let library = Library::load_with_flags(
+            dll, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        ).map_err(|e| format!("Loading the Gemma worker failed: {e}"))?;
+        let main = library.get::<Main>(b"?llama_server@@YAHHPEAPEAD@Z")
+            .map_err(|e| format!("Unsupported llama.cpp runtime: {e}"))?;
+        main(args.len() as i32, argv.as_mut_ptr())
+    };
+    if result != 0 { return Err(format!("Gemma worker exited with code {result}")); }
+    Ok(())
+}
+
 /// Owns an ephemeral `llama-server` child process and guarantees termination on drop.
 struct LlamaServerGuard<'a> {
     child: Option<Child>,
+    watch: Option<super::gpu_budget::Watch>,
     stderr_handle: Option<JoinHandle<String>>,
     cancel_token: Option<&'a Arc<CancellationToken>>,
     port: u16,
@@ -690,52 +791,70 @@ impl<'a> LlamaServerGuard<'a> {
         model_path: &Path,
         port: u16,
         context: usize,
+        hw: &super::hw_profile::HardwareProfile,
         cancel_token: Option<&'a Arc<CancellationToken>>,
     ) -> Result<Self, String> {
-        let mut cmd = Command::new(server_exe);
-        cmd.args([
-            "--model",
-            &model_path.to_string_lossy(),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port.to_string(),
-            "--n-gpu-layers",
-            "99",
-            // Gemma stores input embeddings separately even when all layers are offloaded.
-            "--override-tensor",
-            ".*embd.*=CUDA0",
-            "--fit",
-            "off",
-            "--ctx-size",
-            &context.to_string(),
-            "--batch-size",
-            "512",
-            "--parallel",
-            "1",
-            "--flash-attn",
-            "on",
-            "--no-webui",
-            "--log-disable",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-        if let Some(parent) = server_exe.parent() {
-            cmd.current_dir(parent);
+        let mut cmd = server_command(server_exe)?;
+        let mut args = vec![
+            "--model".to_string(),
+            model_path.to_string_lossy().into_owned(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            port.to_string(),
+            "--device".to_string(),
+            "CUDA0".to_string(),
+            "--threads".to_string(),
+            hw.llama_threads.to_string(),
+            "--threads-batch".to_string(),
+            hw.llama_threads.to_string(),
+            "--poll".to_string(),
+            "0".to_string(),
+            // Avoid Windows mmap working-set bloat & page-fault SSD thrashing (#32373/#33970).
+            "--load-mode".to_string(),
+            "none".to_string(),
+            // Prevent Gemma 4 E4B json_schema thinking leak (#36252).
+            "--reasoning".to_string(),
+            "off".to_string(),
+            "--reasoning-budget".to_string(),
+            "0".to_string(),
+            "--cache-ram".to_string(),
+            hw.llama_cache_ram_mib.to_string(),
+            "--cache-type-k".to_string(),
+            hw.llama_kv_type.to_string(),
+            "--cache-type-v".to_string(),
+            hw.llama_kv_type.to_string(),
+            "--ubatch-size".to_string(),
+            hw.llama_ubatch_size.to_string(),
+            "--batch-size".to_string(),
+            hw.llama_batch_size.to_string(),
+            "--offline".to_string(),
+            "--n-gpu-layers".to_string(),
+            "99".to_string(),
+            "--fit".to_string(),
+            "off".to_string(),
+            "--ctx-size".to_string(),
+            context.to_string(),
+            "--parallel".to_string(),
+            "1".to_string(),
+            "--flash-attn".to_string(),
+            "on".to_string(),
+            // Keep Gemma 4's 512-token SWA layers from evicting the shared rulebook prefix.
+            "--swa-full".to_string(),
+            "--no-webui".to_string(),
+        ];
+        if hw.llama_offload_embd {
+            // Only offload ~2.7 GB lookup tables on GPUs with abundant VRAM (12 GB+).
+            args.push("--override-tensor".to_string());
+            args.push(".*embd.*=CUDA0".to_string());
         }
+        cmd.args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
         apply_low_priority_no_window(&mut cmd);
 
-        AppLogger::emit_cmd_line(
-            "CMD",
-            "info",
-            format!(
-                "\"{}\" --model \"{}\" --host 127.0.0.1 --port {} --n-gpu-layers 99 --override-tensor .*embd.*=CUDA0 --fit off --ctx-size {context} --batch-size 512 --parallel 1 --flash-attn on --no-webui --log-disable",
-                server_exe.display(),
-                model_path.display(),
-                port
-            ),
-        );
+        AppLogger::emit_cmd_line("CMD", "info", format!("{cmd:?}"));
 
         let mut child = cmd
             .spawn()
@@ -768,6 +887,7 @@ impl<'a> LlamaServerGuard<'a> {
         });
 
         Ok(Self {
+            watch: super::gpu_budget::Watch::start(&child, "Gemma"),
             child: Some(child),
             stderr_handle: Some(stderr_handle),
             cancel_token,
@@ -780,6 +900,34 @@ impl<'a> LlamaServerGuard<'a> {
             return handle.join().unwrap_or_default();
         }
         String::new()
+    }
+
+    fn watch_exceeded(&self) -> bool {
+        self.watch.as_ref().is_some_and(|w| w.exceeded())
+    }
+
+    fn check_alive(&mut self) -> Option<String> {
+        if self.watch_exceeded() {
+            return Some("Gemma stopped to protect the 7,500 MB GPU budget".to_string());
+        }
+        if let Some(ref mut child) = self.child {
+            if let Ok(Some(status)) = child.try_wait() {
+                let err_txt = self.take_stderr_tail();
+                let snippet = tail_chars(&err_txt, 500);
+                if snippet.is_empty() {
+                    return Some(format!(
+                        "llama-server exited unexpectedly (code {:?})",
+                        status.code()
+                    ));
+                }
+                return Some(format!(
+                    "llama-server exited unexpectedly (code {:?}): {}",
+                    status.code(),
+                    snippet
+                ));
+            }
+        }
+        None
     }
 
     fn wait_for_health(&mut self, timeout_secs: u64, before_free: u64) -> Result<u64, String> {
@@ -806,13 +954,13 @@ impl<'a> LlamaServerGuard<'a> {
                     ));
                 }
             }
-            let free = get_free_vram_bytes();
+            let free = super::gpu_budget::memory().map_or(0, |m| m.free);
             if free == 0 {
                 return Err("Unable to verify CUDA memory usage".to_string());
             }
             peak = peak.max(before_free.saturating_sub(free));
-            if peak >= GEMMA_VRAM_LIMIT {
-                return Err("Gemma reached the 7 GB GPU budget".to_string());
+            if self.watch_exceeded() {
+                return Err("Gemma reached the 7,500 MB GPU budget".to_string());
             }
             if let Ok(resp) = agent.get(&url).call() {
                 if resp.status() == 200 {
@@ -841,6 +989,7 @@ impl<'a> LlamaServerGuard<'a> {
                 }
             }
         }
+        drop(self.watch.take());
         if let Some(tok) = self.cancel_token {
             tok.set_child_pid(None);
         }
@@ -1107,7 +1256,7 @@ fn build_transcript_windows(
 
         while j < n {
             let seg = &cleaned[j];
-            let line_len = seg.text.chars().count() + 18;
+            let line_len = seg.text.chars().count() + 10;
             if !win.is_empty()
                 && ((seg.end - win_start) > max_window_secs || (char_count + line_len) > max_chars)
             {
@@ -1188,6 +1337,7 @@ fn build_window_messages(
     ignore_other_language: bool,
     exclude_ranges: &[(f64, f64)],
     rulebook: &str,
+    relook: bool,
 ) -> Vec<Value> {
     let win_start = window.first().map(|s| s.start).unwrap_or(0.0);
     let win_end = window.last().map(|s| s.end).unwrap_or(win_start);
@@ -1208,46 +1358,56 @@ fn build_window_messages(
 
     let overlapping_excludes: Vec<String> = exclude_ranges
         .iter()
-        .filter(|(r0, r1)| r1 > r0 && *r1 > win_start && *r0 < win_end)
-        .map(|(r0, r1)| format!("[{}-{}s]", r0.round() as i64, r1.round() as i64))
+        .filter_map(|(r0, r1)| {
+            if r1 <= r0 || *r1 <= win_start || *r0 >= win_end {
+                return None;
+            }
+            let first_line = window.iter().position(|s| s.end > *r0)?;
+            let last_line = window.iter().rposition(|s| s.start < *r1)?;
+            if last_line < first_line {
+                return None;
+            }
+            Some(format!("[{}-{}]", first_line + 1, last_line + 1))
+        })
         .collect();
     let exclude_note = if overlapping_excludes.is_empty() {
         String::new()
     } else {
         format!(
-            "Already selected clip ranges (do NOT repeat these — pick ONLY NEW distinct moments): {}\n",
+            "Already selected line ranges (do NOT repeat these — pick ONLY NEW distinct moments): {}\n",
             overlapping_excludes.join(", ")
         )
     };
 
     let mut lines = Vec::with_capacity(window.len());
-    for seg in window {
+    for (idx, seg) in window.iter().enumerate() {
         let tag = if seg.is_streamer == Some(false) {
             "[G] "
         } else {
             ""
         };
-        lines.push(format!(
-            "[{:.3}-{:.3}s] {}{}",
-            seg.start,
-            seg.end,
-            tag,
-            seg.text
-        ));
+        lines.push(format!("[{}] {}{}", idx + 1, tag, seg.text));
     }
     let transcript_block = lines.join("\n");
 
     let system_msg = format!(
-        "Follow this editorial rulebook strictly when selecting clips from the livestream transcript ONLY. Do not invent context, actions, or timestamps that are not present in the lines.\n\n{}",
+        "Follow this editorial rulebook strictly when selecting clips from the livestream transcript ONLY. Do not invent context, actions, or line numbers that are not present.\n\n{}",
         rulebook
     );
+    let relook_note = if relook {
+        "Recovery pass: look closely for overlooked self-contained jokes, banter, fails, twists, and reactions with clear setup and payoff. Still enforce every editorial filter strictly — never return filler or random clips.\n"
+    } else {
+        ""
+    };
     let user_msg = format!(
-        "Target language: {}\n{}\n{}Window: {}s to {}s\nLines tagged [G] were detected as game/NPC audio rather than the creator.\n\nTranscript:\n{}\n\nApply the rulebook and return JSON {{\"clips\": [...]}} (up to 5 distinct clips, never fill a quota; return {{\"clips\": []}} if nothing meets the bar).",
+        "Target language: {}\n{}\n{}{}Window span: {} lines ({} to {})\nLines tagged [G] were detected as game/NPC audio rather than the creator.\n\nTranscript:\n{}\n\nApply the rulebook strictly. Use start_line and end_line matching the [N] line numbers above. For each candidate clip, write a brief factual topic_summary first before answering the filter booleans. Omit rejected moments entirely. Be highly selective: returning 0-3 standout clips is expected; return {{\"clips\": []}} if nothing meets the bar (max 5, never fill a quota).\nReturn raw JSON only (no markdown fences) with schema: {{\"clips\":[{{\"start_line\":1,\"end_line\":2,\"topic_summary\":\"...\",\"is_stream_tech_or_meta\":false,\"is_minor_or_mundane\":false,\"makes_sense_alone\":true,\"category\":\"shareable_highlight\",\"detected_lang\":\"english\",\"worth_sharing\":true,\"title\":\"...\"}}]}}",
         lang_label,
         other_lang_rule,
         exclude_note,
-        win_start.round() as i64,
-        win_end.round() as i64,
+        relook_note,
+        window.len(),
+        format_mmss(win_start),
+        format_mmss(win_end),
         transcript_block
     );
 
@@ -1265,6 +1425,9 @@ fn select_clips_in_window(
     ignore_other_language: bool,
     exclude_ranges: &[(f64, f64)],
     rulebook: &str,
+    relook: bool,
+    use_schema: bool,
+    log_cache: bool,
 ) -> Result<Vec<Value>, String> {
     let messages = build_window_messages(
         window,
@@ -1272,23 +1435,29 @@ fn select_clips_in_window(
         ignore_other_language,
         exclude_ranges,
         rulebook,
+        relook,
     );
-    let body = json!({
+    let temperature = if relook { 0.25 } else { 0.1 };
+    let mut body = json!({
         "messages": messages,
-        "temperature": 0.1,
+        "temperature": temperature,
         "top_p": 0.9,
-        "max_tokens": 1400,
+        "max_tokens": 1100,
         "stream": false,
-        "response_format": {
+        "cache_prompt": true,
+        "chat_template_kwargs": { "enable_thinking": false }
+    });
+    if use_schema {
+        // Fallback only: strict json_schema runs a 262K-vocab CPU grammar scan per token on Gemma 4.
+        body["response_format"] = json!({
             "type": "json_schema",
             "json_schema": {
                 "name": "clip_selection",
                 "strict": true,
                 "schema": clip_selection_schema()
             }
-        },
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
+        });
+    }
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", port);
     let resp: Value = agent
         .post(&url)
@@ -1297,6 +1466,22 @@ fn select_clips_in_window(
         .map_err(|e| format!("llama-server chat completion error: {}", e))?
         .into_json()
         .map_err(|e| format!("Failed to parse llama-server response JSON: {}", e))?;
+
+    if log_cache {
+        let cache_n = resp
+            .get("timings")
+            .and_then(|t| t.get("cache_n"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let prompt_n = resp
+            .get("timings")
+            .and_then(|t| t.get("prompt_n"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        AppLogger::info(format!(
+            "Gemma prefix cache: cache_n={cache_n}, prompt_n={prompt_n} (schema={use_schema})"
+        ));
+    }
 
     let content = resp
         .get("choices")
@@ -1330,6 +1515,144 @@ fn join_segment_text(segments: &[Segment], start_sec: f64, end_sec: f64, sep: &s
     parts.join(sep)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildClipReject {
+    StreamTech,
+    MinorMundane,
+    NotAlone,
+    Category,
+    NotWorthSharing,
+    WrongLang,
+    BadTime,
+    EmptyText,
+}
+
+#[derive(Default)]
+struct Pass1Stats {
+    raw_picks: usize,
+    kept: usize,
+    stream_tech: usize,
+    minor_mundane: usize,
+    not_alone: usize,
+    category: usize,
+    not_worth_sharing: usize,
+    wrong_lang: usize,
+    bad_time: usize,
+    empty_text: usize,
+    excluded: usize,
+}
+
+impl Pass1Stats {
+    fn record_reject(&mut self, reason: BuildClipReject) {
+        match reason {
+            BuildClipReject::StreamTech => self.stream_tech += 1,
+            BuildClipReject::MinorMundane => self.minor_mundane += 1,
+            BuildClipReject::NotAlone => self.not_alone += 1,
+            BuildClipReject::Category => self.category += 1,
+            BuildClipReject::NotWorthSharing => self.not_worth_sharing += 1,
+            BuildClipReject::WrongLang => self.wrong_lang += 1,
+            BuildClipReject::BadTime => self.bad_time += 1,
+            BuildClipReject::EmptyText => self.empty_text += 1,
+        }
+    }
+
+    fn add(&mut self, other: &Pass1Stats) {
+        self.raw_picks += other.raw_picks;
+        self.kept += other.kept;
+        self.stream_tech += other.stream_tech;
+        self.minor_mundane += other.minor_mundane;
+        self.not_alone += other.not_alone;
+        self.category += other.category;
+        self.not_worth_sharing += other.not_worth_sharing;
+        self.wrong_lang += other.wrong_lang;
+        self.bad_time += other.bad_time;
+        self.empty_text += other.empty_text;
+        self.excluded += other.excluded;
+    }
+
+    fn format_drops(&self) -> String {
+        let mut parts = Vec::new();
+        for (label, count) in [
+            ("stream_tech", self.stream_tech),
+            ("minor_mundane", self.minor_mundane),
+            ("not_alone", self.not_alone),
+            ("category", self.category),
+            ("not_worth_sharing", self.not_worth_sharing),
+            ("wrong_lang", self.wrong_lang),
+            ("bad_time", self.bad_time),
+            ("empty_text", self.empty_text),
+            ("exclude_range", self.excluded),
+        ] {
+            if count > 0 {
+                parts.push(format!("{label}={count}"));
+            }
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewReject {
+    EmptyText,
+    ReactionNoCause,
+    ShoppingMenu,
+    StreamTech,
+    NotShareable,
+}
+
+enum ReviewOutcome {
+    Approved(ClipCandidate),
+    Rejected(ReviewReject),
+}
+
+#[derive(Default)]
+struct Pass2Stats {
+    reviewed: usize,
+    approved: usize,
+    reaction_no_cause: usize,
+    shopping_menu: usize,
+    stream_tech: usize,
+    not_shareable: usize,
+    empty_text: usize,
+}
+
+impl Pass2Stats {
+    fn record_reject(&mut self, reason: ReviewReject) {
+        match reason {
+            ReviewReject::EmptyText => self.empty_text += 1,
+            ReviewReject::ReactionNoCause => self.reaction_no_cause += 1,
+            ReviewReject::ShoppingMenu => self.shopping_menu += 1,
+            ReviewReject::StreamTech => self.stream_tech += 1,
+            ReviewReject::NotShareable => self.not_shareable += 1,
+        }
+    }
+
+    fn format_drops(&self) -> String {
+        let mut parts = Vec::new();
+        for (label, count) in [
+            ("reaction_no_cause", self.reaction_no_cause),
+            ("shopping_menu", self.shopping_menu),
+            ("stream_tech", self.stream_tech),
+            ("not_shareable", self.not_shareable),
+            ("empty_text", self.empty_text),
+        ] {
+            if count > 0 {
+                parts.push(format!("{label}={count}"));
+            }
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+#[cfg(test)]
 fn build_llm_clip(
     pick: &Value,
     window: &[WindowSegment],
@@ -1340,14 +1663,37 @@ fn build_llm_clip(
     pick_index: usize,
     model_short_tag: &str,
 ) -> Option<ClipCandidate> {
+    build_llm_clip_checked(
+        pick,
+        window,
+        all_segments,
+        total_duration,
+        language_mode,
+        ignore_other_language,
+        pick_index,
+        model_short_tag,
+    )
+    .ok()
+}
+
+fn build_llm_clip_checked(
+    pick: &Value,
+    window: &[WindowSegment],
+    all_segments: &[Segment],
+    total_duration: f64,
+    language_mode: &str,
+    ignore_other_language: bool,
+    pick_index: usize,
+    model_short_tag: &str,
+) -> Result<ClipCandidate, BuildClipReject> {
     if pick.get("is_stream_tech_or_meta").and_then(Value::as_bool) != Some(false) {
-        return None;
+        return Err(BuildClipReject::StreamTech);
     }
     if pick.get("is_minor_or_mundane").and_then(Value::as_bool) != Some(false) {
-        return None;
+        return Err(BuildClipReject::MinorMundane);
     }
     if pick.get("makes_sense_alone").and_then(Value::as_bool) != Some(true) {
-        return None;
+        return Err(BuildClipReject::NotAlone);
     }
     let category = pick
         .get("category")
@@ -1356,10 +1702,10 @@ fn build_llm_clip(
         .trim()
         .to_ascii_lowercase();
     if category != "shareable_highlight" {
-        return None;
+        return Err(BuildClipReject::Category);
     }
     if pick.get("worth_sharing").and_then(Value::as_bool) != Some(true) {
-        return None;
+        return Err(BuildClipReject::NotWorthSharing);
     }
 
     if ignore_other_language {
@@ -1370,60 +1716,93 @@ fn build_llm_clip(
             .trim()
             .to_ascii_lowercase();
         if !detected.is_empty() && !allowed_languages(language_mode).contains(&detected) {
-            return None;
+            return Err(BuildClipReject::WrongLang);
         }
     }
 
-    let raw_start = parse_timestamp_sec(pick.get("start_sec").or_else(|| pick.get("start"))?)?;
-    let raw_end = parse_timestamp_sec(pick.get("end_sec").or_else(|| pick.get("end"))?)?;
-    if raw_end <= raw_start {
-        return None;
-    }
+    let (start_sec, mut end_sec, overlapping): (f64, f64, Vec<&WindowSegment>) =
+        if let (Some(sl), Some(el)) = (
+            pick.get("start_line").and_then(Value::as_u64),
+            pick.get("end_line").and_then(Value::as_u64),
+        ) {
+            let sl = sl as usize;
+            let el = el as usize;
+            if sl == 0 || el < sl || el > window.len() {
+                return Err(BuildClipReject::BadTime);
+            }
+            let slice: Vec<&WindowSegment> = window[sl - 1..el].iter().collect();
+            let s0 = slice.first().ok_or(BuildClipReject::BadTime)?.start;
+            let mut e0 = slice.last().ok_or(BuildClipReject::BadTime)?.end;
+            if total_duration > 0.0 {
+                e0 = e0.min(total_duration);
+            }
+            (s0, e0, slice)
+        } else {
+            let raw_start = pick
+                .get("start_sec")
+                .or_else(|| pick.get("start"))
+                .and_then(parse_timestamp_sec)
+                .ok_or(BuildClipReject::BadTime)?;
+            let raw_end = pick
+                .get("end_sec")
+                .or_else(|| pick.get("end"))
+                .and_then(parse_timestamp_sec)
+                .ok_or(BuildClipReject::BadTime)?;
+            if raw_end <= raw_start {
+                return Err(BuildClipReject::BadTime);
+            }
 
-    let win_start = window.first()?.start;
-    let win_end = window.last()?.end;
-    if raw_end < win_start - 5.0 || raw_start > win_end + 5.0 {
-        return None;
-    }
+            let win_start = window.first().ok_or(BuildClipReject::BadTime)?.start;
+            let win_end = window.last().ok_or(BuildClipReject::BadTime)?.end;
+            if raw_end < win_start - 5.0 || raw_start > win_end + 5.0 {
+                return Err(BuildClipReject::BadTime);
+            }
 
-    // Resolve rounded model output to the nearest true line edge before finding overlaps.
-    let nearest = |time: f64, edge: fn(&WindowSegment) -> f64| {
-        window.iter().map(edge)
-            .min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs()))
-            .filter(|value| (value - time).abs() <= 0.5)
-            .unwrap_or(time)
-    };
-    let mut start_sec = nearest(raw_start, |s| s.start).max(win_start);
-    let mut end_sec = nearest(raw_end, |s| s.end).min(win_end);
-    if total_duration > 0.0 {
-        end_sec = end_sec.min(total_duration);
-    }
+            // Resolve rounded model output to the nearest true line edge before finding overlaps.
+            let nearest = |time: f64, edge: fn(&WindowSegment) -> f64| {
+                window.iter().map(edge)
+                    .min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs()))
+                    .filter(|value| (value - time).abs() <= 0.5)
+                    .unwrap_or(time)
+            };
+            let mut s0 = nearest(raw_start, |s| s.start).max(win_start);
+            let mut e0 = nearest(raw_end, |s| s.end).min(win_end);
+            if total_duration > 0.0 {
+                e0 = e0.min(total_duration);
+            }
 
-    // Snap cleanly to the actual transcript lines the LLM picked — NO artificial duration padding.
-    let overlapping: Vec<&WindowSegment> = window
-        .iter()
-        .filter(|s| s.end > start_sec && s.start < end_sec)
-        .collect();
-    if let (Some(first), Some(last)) = (overlapping.first(), overlapping.last()) {
-        start_sec = first.start;
-        end_sec = last.end;
-        if total_duration > 0.0 {
-            end_sec = end_sec.min(total_duration);
-        }
-    }
+            // Snap cleanly to the actual transcript lines the LLM picked — NO artificial duration padding.
+            let overlap: Vec<&WindowSegment> = window
+                .iter()
+                .filter(|s| s.end > s0 && s.start < e0)
+                .collect();
+            if let (Some(first), Some(last)) = (overlap.first(), overlap.last()) {
+                s0 = first.start;
+                e0 = last.end;
+                if total_duration > 0.0 {
+                    e0 = e0.min(total_duration);
+                }
+            }
+            (s0, e0, overlap)
+        };
 
     let mut dur = end_sec - start_sec;
     if dur <= 0.5 {
-        return None;
+        return Err(BuildClipReject::BadTime);
     }
     if dur > MAX_MERGED_SECS {
-        end_sec = overlapping.iter().rev().find(|seg| seg.end <= start_sec + MAX_MERGED_SECS)?.end;
+        end_sec = overlapping
+            .iter()
+            .rev()
+            .find(|seg| seg.end <= start_sec + MAX_MERGED_SECS)
+            .ok_or(BuildClipReject::BadTime)?
+            .end;
         dur = end_sec - start_sec;
     }
 
     let joined_text = join_segment_text(all_segments, start_sec, end_sec, " ");
     if joined_text.is_empty() {
-        return None;
+        return Err(BuildClipReject::EmptyText);
     }
 
     let preview_text = take_chars(&joined_text, 180).trim().to_string();
@@ -1452,7 +1831,7 @@ fn build_llm_clip(
     let start_ms = (start_sec * 1000.0).round() as i64;
     let end_ms = (end_sec * 1000.0).round() as i64;
 
-    Some(ClipCandidate {
+    Ok(ClipCandidate {
         id: format!("llm-{}-{}-{}", start_ms, end_ms, pick_index),
         title: raw_title,
         peak_energy: 0.0,
@@ -1562,6 +1941,169 @@ fn merge_and_dedupe_clips(
     merged
 }
 
+fn evaluate_review_verdict(
+    verdict: &Value,
+    clip: &ClipCandidate,
+    model_short_tag: &str,
+) -> Result<ReviewOutcome, String> {
+    if !verdict["what_literally_happens"].is_string() {
+        return Err("Missing review field: what_literally_happens".to_string());
+    }
+    for key in [
+        "is_just_reaction_without_cause",
+        "is_ordinary_shopping_or_menu_talk",
+        "is_stream_or_tech_talk",
+        "stranger_would_share_it",
+    ] {
+        if !verdict[key].is_boolean() {
+            return Err(format!("Missing review field: {key}"));
+        }
+    }
+
+    if verdict
+        .get("is_just_reaction_without_cause")
+        .and_then(Value::as_bool)
+        != Some(false)
+    {
+        return Ok(ReviewOutcome::Rejected(ReviewReject::ReactionNoCause));
+    }
+    if verdict
+        .get("is_ordinary_shopping_or_menu_talk")
+        .and_then(Value::as_bool)
+        != Some(false)
+    {
+        return Ok(ReviewOutcome::Rejected(ReviewReject::ShoppingMenu));
+    }
+    if verdict
+        .get("is_stream_or_tech_talk")
+        .and_then(Value::as_bool)
+        != Some(false)
+    {
+        return Ok(ReviewOutcome::Rejected(ReviewReject::StreamTech));
+    }
+    if verdict
+        .get("stranger_would_share_it")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        return Ok(ReviewOutcome::Rejected(ReviewReject::NotShareable));
+    }
+
+    let mut updated = clip.clone();
+    updated.ai_score = None;
+    updated.ai_reason = None;
+    updated.hook_tags = vec![model_short_tag.to_string()];
+    Ok(ReviewOutcome::Approved(updated))
+}
+
+fn review_clips_batch(
+    agent: &ureq::Agent,
+    port: u16,
+    batch: &[&ClipCandidate],
+    all_segments: &[Segment],
+    rulebook: &str,
+    model_short_tag: &str,
+    use_schema: bool,
+) -> Result<Vec<Option<ReviewOutcome>>, String> {
+    let mut outcomes: Vec<Option<ReviewOutcome>> = (0..batch.len()).map(|_| None).collect();
+    let mut blocks = Vec::with_capacity(batch.len());
+    let mut active_indices = Vec::with_capacity(batch.len());
+
+    for (idx, clip) in batch.iter().enumerate() {
+        let full_text = join_segment_text(all_segments, clip.start_sec, clip.end_sec, "\n");
+        if full_text.is_empty() {
+            outcomes[idx] = Some(ReviewOutcome::Rejected(ReviewReject::EmptyText));
+            continue;
+        }
+        let req_id = active_indices.len() + 1;
+        active_indices.push(idx);
+        blocks.push(format!(
+            "=== CLIP {req_id} ===\nProposed title: {}\nTranscript:\n\"\"\"{}\"\"\"",
+            clip.title, full_text
+        ));
+    }
+    if active_indices.is_empty() {
+        return Ok(outcomes);
+    }
+
+    let n = active_indices.len();
+    let messages = vec![
+        json!({
+            "role": "system",
+            "content": format!(
+                "You are a ruthless final editor auditing proposed YouTube Short / Instagram Reel transcripts. Reject generously — it is better to return fewer great clips than waste the creator's time on weak clips. Follow the rulebook strictly:\n\n{}",
+                rulebook
+            )
+        }),
+        json!({
+            "role": "user",
+            "content": format!(
+                "Review each of the {n} clips independently strictly from its own transcript lines:\n\n{}\n\nFor each clip id (1..{n}):\n- what_literally_happens: one short factual sentence stating only what literally happens in those lines (no guessing unseen gameplay).\n- is_just_reaction_without_cause: true if just swearing, shock, or emotion without explaining what caused it.\n- is_ordinary_shopping_or_menu_talk: true if mainly naming/shouting an item or browsing a store/menu/options.\n- is_stream_or_tech_talk: true if about streaming setup, software, hardware, quality, settings, or wrong stream.\n- stranger_would_share_it: true ONLY if a stranger scrolling Reels would genuinely laugh, gasp, or share this with a friend.\nReturn raw JSON only (no markdown fences): {{\"reviews\":[{{\"id\":1,\"what_literally_happens\":\"...\",\"is_just_reaction_without_cause\":false,\"is_ordinary_shopping_or_menu_talk\":false,\"is_stream_or_tech_talk\":false,\"stranger_would_share_it\":true}}]}}",
+                blocks.join("\n\n")
+            )
+        }),
+    ];
+
+    let max_tokens = (n * 140).clamp(280, 1400);
+    let mut body = json!({
+        "messages": messages,
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
+        "stream": false,
+        "cache_prompt": true,
+        "chat_template_kwargs": { "enable_thinking": false }
+    });
+    if use_schema {
+        body["response_format"] = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "clip_batch_review",
+                "strict": true,
+                "schema": batch_review_schema(n)
+            }
+        });
+    }
+    let url = format!("http://127.0.0.1:{}/v1/chat/completions", port);
+    let resp: Value = agent
+        .post(&url)
+        .set("Content-Type", "application/json")
+        .send_json(body)
+        .map_err(|e| format!("Batch review request failed: {e}"))?
+        .into_json()
+        .map_err(|e| format!("Invalid batch review response: {e}"))?;
+    let raw = resp
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let parsed = parse_review_verdict(raw).ok_or("Incomplete batch review")?;
+    let arr = parsed
+        .get("reviews")
+        .and_then(Value::as_array)
+        .ok_or("Missing reviews array")?;
+
+    for item in arr {
+        let Some(id) = item.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let pos = id as usize;
+        if pos == 0 || pos > active_indices.len() {
+            continue;
+        }
+        let batch_idx = active_indices[pos - 1];
+        if outcomes[batch_idx].is_some() {
+            continue;
+        }
+        if let Ok(res) = evaluate_review_verdict(item, batch[batch_idx], model_short_tag) {
+            outcomes[batch_idx] = Some(res);
+        }
+    }
+    Ok(outcomes)
+}
+
 fn review_selected_clip(
     agent: &ureq::Agent,
     port: u16,
@@ -1569,10 +2111,11 @@ fn review_selected_clip(
     all_segments: &[Segment],
     rulebook: &str,
     model_short_tag: &str,
-) -> Result<Option<ClipCandidate>, String> {
+    use_schema: bool,
+) -> Result<ReviewOutcome, String> {
     let full_text = join_segment_text(all_segments, clip.start_sec, clip.end_sec, "\n");
     if full_text.is_empty() {
-        return Ok(None);
+        return Ok(ReviewOutcome::Rejected(ReviewReject::EmptyText));
     }
 
     let messages = vec![
@@ -1586,27 +2129,30 @@ fn review_selected_clip(
         json!({
             "role": "user",
             "content": format!(
-                "Proposed title: {}\nTranscript:\n\"\"\"{}\"\"\"\n\nAnswer honestly strictly from the words above:\n1. what_literally_happens: 1 plain sentence summarizing only what is actually written.\n2. is_just_reaction_without_cause: true if it is just swearing, shock, or emotion without explaining what caused it.\n3. is_ordinary_shopping_or_menu_talk: true if it is mainly naming/shouting an item or browsing a store/menu/options.\n4. is_stream_or_tech_talk: true if it is about streaming setup, software, hardware, quality, settings, or wrong stream.\n5. stranger_would_share_it: true ONLY if a stranger scrolling Reels would genuinely laugh, gasp, or share this with a friend.",
+                "Proposed title: {}\nTranscript:\n\"\"\"{}\"\"\"\n\nAnswer honestly strictly from the words above:\n1. what_literally_happens: one short factual sentence stating only what literally happens in the lines above (no guessing unseen gameplay).\n2. is_just_reaction_without_cause: true if it is just swearing, shock, or emotion without explaining what caused it.\n3. is_ordinary_shopping_or_menu_talk: true if it is mainly naming/shouting an item or browsing a store/menu/options.\n4. is_stream_or_tech_talk: true if it is about streaming setup, software, hardware, quality, settings, or wrong stream.\n5. stranger_would_share_it: true ONLY if a stranger scrolling Reels would genuinely laugh, gasp, or share this with a friend.\nReturn raw JSON only (no markdown fences): {{\"what_literally_happens\":\"...\",\"is_just_reaction_without_cause\":false,\"is_ordinary_shopping_or_menu_talk\":false,\"is_stream_or_tech_talk\":false,\"stranger_would_share_it\":true}}",
                 clip.title, full_text
             )
         }),
     ];
 
-    let body = json!({
+    let mut body = json!({
         "messages": messages,
         "temperature": 0.0,
-        "max_tokens": 220,
+        "max_tokens": 280,
         "stream": false,
-        "response_format": {
+        "cache_prompt": true,
+        "chat_template_kwargs": { "enable_thinking": false }
+    });
+    if use_schema {
+        body["response_format"] = json!({
             "type": "json_schema",
             "json_schema": {
                 "name": "clip_review",
                 "strict": true,
                 "schema": review_schema()
             }
-        },
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
+        });
+    }
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", port);
     let resp: Value = agent
         .post(&url)
@@ -1624,44 +2170,46 @@ fn review_selected_clip(
         .and_then(Value::as_str)
         .unwrap_or("");
     let verdict = parse_review_verdict(raw).ok_or("Incomplete final review")?;
-    for key in ["is_just_reaction_without_cause", "is_ordinary_shopping_or_menu_talk",
-                "is_stream_or_tech_talk", "stranger_would_share_it"] {
-        if !verdict[key].is_boolean() {
-            return Err(format!("Missing review field: {key}"));
-        }
-    }
+    evaluate_review_verdict(&verdict, clip, model_short_tag)
+}
 
-    if verdict.get("is_just_reaction_without_cause").and_then(Value::as_bool) != Some(false) {
-        return Ok(None);
-    }
-    if verdict.get("is_ordinary_shopping_or_menu_talk").and_then(Value::as_bool) != Some(false) {
-        return Ok(None);
-    }
-    if verdict.get("is_stream_or_tech_talk").and_then(Value::as_bool) != Some(false) {
-        return Ok(None);
-    }
-    if verdict.get("stranger_would_share_it").and_then(Value::as_bool) != Some(true) {
-        return Ok(None);
-    }
-
-    let mut updated = clip.clone();
-    updated.ai_score = None;
-    updated.ai_reason = None;
-    updated.hook_tags = vec![model_short_tag.to_string()];
-    Ok(Some(updated))
+enum InferenceError {
+    Cancelled,
+    ServerDied(String),
+    RequestFailed(String),
 }
 
 fn retry_inference<T>(
     cancel_token: Option<&Arc<CancellationToken>>,
-    request: impl Fn() -> Result<T, String>,
-) -> Result<T, String> {
-    request().or_else(|error| {
-        if is_cancelled(cancel_token) {
-            return Err("Cancelled by user".into());
+    guard: &mut LlamaServerGuard<'_>,
+    request: impl Fn(bool) -> Result<T, String>,
+) -> Result<T, InferenceError> {
+    // First attempt omits json_schema to avoid Gemma 4's slow 262K-vocab CPU grammar scan;
+    // retry once with strict json_schema if output fails parsing/validation.
+    match request(false) {
+        Ok(val) => Ok(val),
+        Err(error) => {
+            if is_cancelled(cancel_token) {
+                return Err(InferenceError::Cancelled);
+            }
+            if let Some(reason) = guard.check_alive() {
+                return Err(InferenceError::ServerDied(reason));
+            }
+            AppLogger::warn(format!("Retrying local inference with strict JSON schema: {error}"));
+            match request(true) {
+                Ok(val) => Ok(val),
+                Err(retry_err) => {
+                    if is_cancelled(cancel_token) {
+                        return Err(InferenceError::Cancelled);
+                    }
+                    if let Some(reason) = guard.check_alive() {
+                        return Err(InferenceError::ServerDied(reason));
+                    }
+                    Err(InferenceError::RequestFailed(retry_err))
+                }
+            }
         }
-        AppLogger::warn(format!("Retrying local inference once: {error}"));
-        request()
-    })
+    }
 }
 
 /// Runs the two-pass transcript-only Gemma 4 clip selector directly in pure Rust using an
@@ -1702,8 +2250,8 @@ where
         .collect();
 
     // Reserve prompt and reply space, including for dense Hindi text.
-    let free_bytes = get_free_vram_bytes();
-    let mut windows = build_transcript_windows(segments, MAX_WINDOW_SECS, MAX_WINDOW_CHARS, OVERLAP_SECS);
+    let free_bytes = available_gpu_budget();
+    let windows = build_transcript_windows(segments, MAX_WINDOW_SECS, MAX_WINDOW_CHARS, OVERLAP_SECS);
     if windows.is_empty() {
         return Ok(ClipEvaluatorOutcome {
             clips: Vec::new(),
@@ -1715,6 +2263,9 @@ where
         });
     }
 
+    let hw = super::hw_profile::detect(free_bytes);
+    AppLogger::info(format!("Hardware profile: {}", hw.summary()));
+
     let free_gb = free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     if free_bytes < COMPACT_MIN_FREE_VRAM_BYTES {
         return Ok(ClipEvaluatorOutcome {
@@ -1724,7 +2275,7 @@ where
             elapsed_secs: round_n(t0.elapsed().as_secs_f64(), 1),
             skipped: true,
             reason: Some(format!(
-                "insufficient_vram: {:.2} GB free (< 3.75 GiB required; GPU-only policy enabled)",
+                "insufficient_vram: {:.2} GiB free (< 2.61 GiB required; GPU-only policy enabled)",
                 free_gb
             )),
         });
@@ -1744,20 +2295,52 @@ where
         label: "Gemma 4 E2B Q4_K_M",
         short_tag: "Gemma 4 E2B",
     };
-    let candidates: Vec<ModelCandidate> = if free_bytes >= PRIMARY_MIN_FREE_VRAM_BYTES {
+    let candidates: Vec<ModelCandidate> = if hw.prefer_compact_llm {
+        AppLogger::info("Host RAM is constrained; preferring Gemma 4 E2B Q4_K_M.");
+        vec![compact]
+    } else if free_bytes >= PRIMARY_MIN_FREE_VRAM_BYTES {
         vec![primary, compact]
     } else {
         vec![compact]
     };
 
-    let mut active_guard: Option<LlamaServerGuard<'_>> = None;
-    let mut active_model: Option<ModelCandidate> = None;
-    let mut used_gb = 0.0_f64;
-    let mut errors = Vec::new();
+    let mut tiers: Vec<(ModelCandidate, usize)> = Vec::new();
+    for cand in &candidates {
+        let is_primary = cand.repo_id == PRIMARY_REPO_ID;
+        for context in context_options(free_bytes, is_primary, hw.llama_kv_type) {
+            tiers.push((cand.clone(), context));
+        }
+    }
+    if tiers.is_empty() {
+        return Ok(ClipEvaluatorOutcome {
+            clips: Vec::new(),
+            provider: "none".to_string(),
+            window_count: windows.len(),
+            elapsed_secs: round_n(t0.elapsed().as_secs_f64(), 1),
+            skipped: true,
+            reason: Some(format!(
+                "insufficient_vram: {:.2} GiB free (GPU-only policy enabled)",
+                free_gb
+            )),
+        });
+    }
 
-    'models: for cand in candidates {
+    let mut rulebook = load_selection_rulebook();
+    if relook {
+        rulebook.push_str("\nRevisit overlooked sarcasm, callbacks, banter and sudden reversals. Read the setup before judging a reaction. Keep the same quality bar.");
+    }
+
+    let mut errors = Vec::new();
+    let mut failed_repos: HashSet<&'static str> = HashSet::new();
+    let mut had_midrun_server_death = false;
+
+    for (tier_idx, (cand, context)) in tiers.iter().enumerate() {
+        let context = *context;
         if is_cancelled(cancel_token) {
             return Err("Cancelled by user".to_string());
+        }
+        if failed_repos.contains(cand.repo_id) {
+            continue;
         }
         let model_path = match ensure_gguf_model(
             cand.repo_id,
@@ -1771,6 +2354,7 @@ where
                 if e == "Cancelled by user" {
                     return Err(e);
                 }
+                failed_repos.insert(cand.repo_id);
                 errors.push(format!("{}: {}", cand.label, e));
                 continue;
             }
@@ -1779,6 +2363,7 @@ where
         let port = match pick_free_port() {
             Ok(p) => p,
             Err(e) => {
+                failed_repos.insert(cand.repo_id);
                 errors.push(format!("{}: {}", cand.label, e));
                 continue;
             }
@@ -1786,184 +2371,406 @@ where
 
         let is_primary = cand.repo_id == PRIMARY_REPO_ID;
         let minimum = if is_primary { PRIMARY_MIN_FREE_VRAM_BYTES } else { COMPACT_MIN_FREE_VRAM_BYTES };
-        for context in context_options(get_free_vram_bytes(), is_primary) {
-            if is_cancelled(cancel_token) {
-                return Err("Cancelled by user".to_string());
-            }
-            let before_free = get_free_vram_bytes();
-            if before_free < minimum || !context_options(before_free, is_primary).any(|c| c == context) {
-                continue;
-            }
-            let message = format!("Starting {} with {context} tokens on CUDA...", cand.label);
-            on_status(8.0, message.clone());
-            AppLogger::info(message);
-            let mut guard = match LlamaServerGuard::start(&server_exe, &model_path, port, context, cancel_token) {
-                Ok(guard) => guard,
-                Err(e) => {
-                    errors.push(format!("{}: {}", cand.label, e));
-                    break;
-                }
-            };
-            match guard.wait_for_health(90, before_free) {
-                Ok(peak) => {
-                    used_gb = peak as f64 / (1024.0 * 1024.0 * 1024.0);
-                    let char_limit = transcript_char_limit(context);
-                    if char_limit != MAX_WINDOW_CHARS {
-                        windows = build_transcript_windows(segments, MAX_WINDOW_SECS, char_limit, OVERLAP_SECS);
-                    }
-                    AppLogger::info(format!("Gemma CUDA context: {context} tokens, peak startup VRAM {used_gb:.2} GiB"));
-                    active_guard = Some(guard);
-                    active_model = Some(cand);
-                    break 'models;
-                }
-                Err(e) => {
-                    guard.stop();
-                    if e == "Cancelled by user" {
-                        return Err(e);
-                    }
-                    AppLogger::warn(format!("{} at {context} tokens: {e}", cand.label));
-                    errors.push(format!("{} at {context} tokens: {e}", cand.label));
-                }
-            }
-        }
-    }
-
-    let (mut guard, model) = match (active_guard, active_model) {
-        (Some(g), Some(m)) => (g, m),
-        _ => {
-            return Ok(ClipEvaluatorOutcome {
-                clips: Vec::new(),
-                provider: "none".to_string(),
-                window_count: windows.len(),
-                elapsed_secs: round_n(t0.elapsed().as_secs_f64(), 1),
-                skipped: true,
-                reason: Some(if errors.is_empty() {
-                    "failed_to_start_llama_server".to_string()
-                } else {
-                    errors.join("; ")
-                }),
-            });
-        }
-    };
-
-    let port = guard.port;
-    let provider_label = format!("CUDA llama.cpp {} ({:.1} GiB at startup)", model.label, used_gb);
-    let total_win = windows.len();
-    on_status(
-        10.0,
-        format!(
-            "Ready on {}. Scanning {} transcript window(s)...",
-            provider_label, total_win
-        ),
-    );
-    AppLogger::info(format!(
-        "Clip selector ready on {} ({} window(s))",
-        provider_label, total_win
-    ));
-
-    let mut rulebook = load_selection_rulebook();
-    if relook {
-        rulebook.push_str("\nRevisit overlooked sarcasm, callbacks, banter and sudden reversals. Read the setup before judging a reaction. Keep the same quality bar.");
-    }
-    let pass1_agent = build_http_agent(180);
-    let mut raw_picks: Vec<ClipCandidate> = Vec::new();
-    let mut pick_counter = 0usize;
-
-    for (idx, win) in windows.iter().enumerate() {
-        if is_cancelled(cancel_token) {
-            guard.stop();
-            return Err("Cancelled by user".to_string());
-        }
-        let pct = 10.0 + ((idx + 1) as f32 / total_win.max(1) as f32) * 86.0;
-        let w_start = format_mmss(win.first().map(|s| s.start).unwrap_or(0.0));
-        let w_end = format_mmss(win.last().map(|s| s.end).unwrap_or(0.0));
-        on_status(
-            (pct * 10.0).round() / 10.0,
-            format!(
-                "Scanning transcript window {}/{} ({} - {})...",
-                idx + 1,
-                total_win,
-                w_start,
-                w_end
-            ),
-        );
-
-        // Fully covered windows cannot contain a new, non-overlapping selection.
-        if clean_excludes.iter().any(|&(start, end)| {
-            start <= win[0].start && end >= win[win.len() - 1].end
-        }) {
+        let Some(memory) = super::gpu_budget::memory() else {
+            errors.push(format!("{} at {context} tokens: unable to read GPU memory", cand.label));
+            continue;
+        };
+        let before_free = memory.available();
+        if before_free < minimum
+            || !context_options(before_free, is_primary, hw.llama_kv_type).any(|c| c == context)
+        {
             continue;
         }
-        let select = || select_clips_in_window(
-            &pass1_agent, port, win, &lang_mode, ignore_other_language, &clean_excludes, &rulebook,
-        );
-        let picks = retry_inference(cancel_token, select)
-            .map_err(|e| format!("Highlight scan failed at {w_start}: {e}"))?;
 
-        for pick in picks.iter().take(5) {
-            if let Some(built) = build_llm_clip(
-                pick,
-                win,
+        let message = format!(
+            "Starting {} with {context} tokens on CUDA ({}, kv={}, embd_gpu={})...",
+            cand.label,
+            hw.tier.as_str(),
+            hw.llama_kv_type,
+            hw.llama_offload_embd
+        );
+        on_status(8.0, message.clone());
+        AppLogger::info(message);
+        let mut guard = match LlamaServerGuard::start(
+            &server_exe,
+            &model_path,
+            port,
+            context,
+            &hw,
+            cancel_token,
+        ) {
+            Ok(guard) => guard,
+            Err(e) => {
+                failed_repos.insert(cand.repo_id);
+                errors.push(format!("{}: {}", cand.label, e));
+                continue;
+            }
+        };
+        let used_gb = match guard.wait_for_health(90, memory.free) {
+            Ok(peak) => peak as f64 / (1024.0 * 1024.0 * 1024.0),
+            Err(e) => {
+                guard.stop();
+                if e == "Cancelled by user" {
+                    return Err(e);
+                }
+                AppLogger::warn(format!("{} at {context} tokens: {e}", cand.label));
+                errors.push(format!("{} at {context} tokens: {e}", cand.label));
+                continue;
+            }
+        };
+
+        let char_limit = transcript_char_limit(context);
+        let rebuilt_windows;
+        let active_windows = if char_limit == MAX_WINDOW_CHARS {
+            &windows
+        } else {
+            rebuilt_windows = build_transcript_windows(segments, MAX_WINDOW_SECS, char_limit, OVERLAP_SECS);
+            &rebuilt_windows
+        };
+        AppLogger::info(format!(
+            "Gemma CUDA context: {context} tokens, peak startup VRAM {used_gb:.2} GiB"
+        ));
+
+        let port = guard.port;
+        let scan_start = Instant::now();
+        let provider_label = format!("CUDA llama.cpp {} ({:.1} GiB at startup)", cand.label, used_gb);
+        let total_win = active_windows.len();
+        on_status(
+            10.0,
+            format!(
+                "Ready on {}. Scanning {} transcript window(s)...",
+                provider_label, total_win
+            ),
+        );
+        AppLogger::info(format!(
+            "Clip selector ready on {} ({} window(s), ctx {}, relook={})",
+            provider_label, total_win, context, relook
+        ));
+
+        let pass1_agent = build_http_agent(180);
+        let mut raw_picks: Vec<ClipCandidate> = Vec::new();
+        let mut pick_counter = 0usize;
+        let mut pass1 = Pass1Stats::default();
+
+        let tier_result: Result<ClipEvaluatorOutcome, InferenceError> = 'scan: {
+            for (idx, win) in active_windows.iter().enumerate() {
+                if is_cancelled(cancel_token) {
+                    break 'scan Err(InferenceError::Cancelled);
+                }
+                let pct = 10.0 + (idx as f32 / total_win.max(1) as f32) * 90.0;
+                let w_start = format_mmss(win.first().map(|s| s.start).unwrap_or(0.0));
+                let w_end = format_mmss(win.last().map(|s| s.end).unwrap_or(0.0));
+                on_status(
+                    (pct * 10.0).round() / 10.0,
+                    format!(
+                        "Scanning transcript window {}/{} ({} - {})...",
+                        idx + 1,
+                        total_win,
+                        w_start,
+                        w_end
+                    ),
+                );
+
+                // Fully covered windows cannot contain a new, non-overlapping selection.
+                if clean_excludes.iter().any(|&(start, end)| {
+                    start <= win[0].start && end >= win[win.len() - 1].end
+                }) {
+                    AppLogger::info(format!(
+                        "Window {}/{} ({}-{}): skipped (fully covered by existing clips)",
+                        idx + 1,
+                        total_win,
+                        w_start,
+                        w_end
+                    ));
+                    continue;
+                }
+                let select = |use_schema: bool| select_clips_in_window(
+                    &pass1_agent,
+                    port,
+                    win,
+                    &lang_mode,
+                    ignore_other_language,
+                    &clean_excludes,
+                    &rulebook,
+                    relook,
+                    use_schema,
+                    idx < 2,
+                );
+                let picks = match retry_inference(cancel_token, &mut guard, select) {
+                    Ok(p) => p,
+                    Err(InferenceError::RequestFailed(e)) => {
+                        break 'scan Err(InferenceError::RequestFailed(format!(
+                            "Highlight scan failed at {w_start}: {e}"
+                        )));
+                    }
+                    Err(other) => break 'scan Err(other),
+                };
+
+                let mut win_stats = Pass1Stats::default();
+                for pick in picks.iter().take(5) {
+                    win_stats.raw_picks += 1;
+                    match build_llm_clip_checked(
+                        pick,
+                        win,
+                        segments,
+                        total_duration,
+                        &lang_mode,
+                        ignore_other_language,
+                        pick_counter,
+                        cand.short_tag,
+                    ) {
+                        Ok(built) => {
+                            if !overlaps_any_exclude_range(built.start_sec, built.end_sec, &clean_excludes) {
+                                raw_picks.push(built);
+                                pick_counter += 1;
+                                win_stats.kept += 1;
+                            } else {
+                                win_stats.excluded += 1;
+                            }
+                        }
+                        Err(reject) => {
+                            win_stats.record_reject(reject);
+                        }
+                    }
+                }
+                let win_drops = win_stats.format_drops();
+                AppLogger::info(format!(
+                    "Window {}/{} ({}-{}): {} raw pick(s), {} kept{}",
+                    idx + 1,
+                    total_win,
+                    w_start,
+                    w_end,
+                    win_stats.raw_picks,
+                    win_stats.kept,
+                    if win_drops == "none" {
+                        String::new()
+                    } else {
+                        format!(" [drops: {win_drops}]")
+                    }
+                ));
+                pass1.add(&win_stats);
+            }
+
+            let merged_clips = merge_and_dedupe_clips(
+                raw_picks,
                 segments,
-                total_duration,
-                &lang_mode,
-                ignore_other_language,
-                pick_counter,
-                model.short_tag,
-            ) {
-                if !overlaps_any_exclude_range(built.start_sec, built.end_sec, &clean_excludes) {
-                    raw_picks.push(built);
-                    pick_counter += 1;
+                MERGE_GAP_SECS,
+                MAX_MERGED_SECS,
+                MAX_DEDUPE_OVERLAP_RATIO,
+            );
+
+            let review_start = Instant::now();
+            AppLogger::info(format!(
+                "Transcript scan: {:.1}s — {} raw pick(s), {} kept after gates, {} merged [pass1 drops: {}]",
+                scan_start.elapsed().as_secs_f64(),
+                pass1.raw_picks,
+                pass1.kept,
+                merged_clips.len(),
+                pass1.format_drops()
+            ));
+
+            let mut final_clips = Vec::new();
+            let mut pass2 = Pass2Stats::default();
+            if !merged_clips.is_empty() {
+                let pass2_agent = build_http_agent(180);
+                let merged_len = merged_clips.len();
+                let batch_limit = if context <= 8192 { 4 } else { REVIEW_BATCH_SIZE };
+                let batch_char_limit = if context <= 8192 {
+                    4000
+                } else {
+                    REVIEW_BATCH_MAX_CHARS
+                };
+                let mut cursor = 0usize;
+                let mut batch_num = 0usize;
+
+                while cursor < merged_len {
+                    if is_cancelled(cancel_token) {
+                        break 'scan Err(InferenceError::Cancelled);
+                    }
+                    let mut batch: Vec<&ClipCandidate> = Vec::with_capacity(batch_limit);
+                    let mut batch_chars = 0usize;
+                    while cursor < merged_len && batch.len() < batch_limit {
+                        let c = &merged_clips[cursor];
+                        let est = join_segment_text(segments, c.start_sec, c.end_sec, "\n").len()
+                            + c.title.len()
+                            + 64;
+                        if !batch.is_empty() && batch_chars + est > batch_char_limit {
+                            break;
+                        }
+                        batch.push(c);
+                        batch_chars += est;
+                        cursor += 1;
+                    }
+                    batch_num += 1;
+                    let reviewed_so_far = pass2.reviewed;
+                    let pct = 100.0 * reviewed_so_far as f32 / merged_len as f32;
+                    on_status(
+                        (pct * 10.0).round() / 10.0,
+                        format!(
+                            "Final editor review {}-{}/{} (batch {})...",
+                            reviewed_so_far + 1,
+                            cursor,
+                            merged_len,
+                            batch_num
+                        ),
+                    );
+
+                    let batch_call = |use_schema: bool| {
+                        review_clips_batch(
+                            &pass2_agent,
+                            port,
+                            &batch,
+                            segments,
+                            &rulebook,
+                            cand.short_tag,
+                            use_schema,
+                        )
+                    };
+                    let batch_results = match retry_inference(cancel_token, &mut guard, batch_call)
+                    {
+                        Ok(res) => res,
+                        Err(InferenceError::RequestFailed(e)) => {
+                            AppLogger::warn(format!(
+                                "Batch review {batch_num} fell back to single-clip review: {e}"
+                            ));
+                            (0..batch.len()).map(|_| None).collect()
+                        }
+                        Err(other) => break 'scan Err(other),
+                    };
+
+                    for (b_idx, slot) in batch_results.into_iter().enumerate() {
+                        let outcome = match slot {
+                            Some(res) => res,
+                            None => {
+                                let clip_cand = batch[b_idx];
+                                let single = |use_schema: bool| {
+                                    review_selected_clip(
+                                        &pass2_agent,
+                                        port,
+                                        clip_cand,
+                                        segments,
+                                        &rulebook,
+                                        cand.short_tag,
+                                        use_schema,
+                                    )
+                                };
+                                match retry_inference(cancel_token, &mut guard, single) {
+                                    Ok(res) => res,
+                                    Err(err) => break 'scan Err(err),
+                                }
+                            }
+                        };
+                        pass2.reviewed += 1;
+                        match outcome {
+                            ReviewOutcome::Approved(approved) => {
+                                pass2.approved += 1;
+                                final_clips.push(approved);
+                            }
+                            ReviewOutcome::Rejected(reject) => {
+                                pass2.record_reject(reject);
+                            }
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    let merged_clips = merge_and_dedupe_clips(
-        raw_picks,
-        segments,
-        MERGE_GAP_SECS,
-        MAX_MERGED_SECS,
-        MAX_DEDUPE_OVERLAP_RATIO,
-    );
+            AppLogger::info(format!(
+                "Final review: {:.1}s — {}/{} approved [pass2 drops: {}]",
+                review_start.elapsed().as_secs_f64(),
+                pass2.approved,
+                pass2.reviewed,
+                pass2.format_drops()
+            ));
 
-    let mut final_clips = Vec::new();
-    if !merged_clips.is_empty() {
-        let pass2_agent = build_http_agent(120);
-        let merged_len = merged_clips.len();
-        for (r_idx, cand) in merged_clips.iter().enumerate() {
-            if is_cancelled(cancel_token) {
+            let reason = if final_clips.is_empty() {
+                let mut msg = format!(
+                    "0 clips passed review ({} {context} ctx, {} window(s), {} raw pick(s), {} merged, {} approved",
+                    cand.short_tag,
+                    total_win,
+                    pass1.raw_picks,
+                    merged_clips.len(),
+                    pass2.approved,
+                );
+                let p1_drops = pass1.format_drops();
+                if p1_drops != "none" {
+                    msg.push_str(&format!("; pass1 drops: {p1_drops}"));
+                }
+                let p2_drops = pass2.format_drops();
+                if p2_drops != "none" {
+                    msg.push_str(&format!("; pass2 drops: {p2_drops}"));
+                }
+                msg.push(')');
+                Some(msg)
+            } else {
+                None
+            };
+
+            let elapsed_secs = round_n(t0.elapsed().as_secs_f64(), 1);
+            Ok(ClipEvaluatorOutcome {
+                clips: final_clips,
+                provider: provider_label,
+                window_count: total_win,
+                elapsed_secs,
+                skipped: false,
+                reason,
+            })
+        };
+
+        match tier_result {
+            Ok(outcome) => {
+                guard.stop();
+                return Ok(outcome);
+            }
+            Err(InferenceError::Cancelled) => {
                 guard.stop();
                 return Err("Cancelled by user".to_string());
             }
-            let pct = 96.0 + ((r_idx + 1) as f32 / merged_len as f32) * 3.5;
-            on_status(
-                (pct * 10.0).round() / 10.0,
-                format!("Final editor review {}/{}...", r_idx + 1, merged_len),
-            );
-            let review = || review_selected_clip(
-                &pass2_agent,
-                port,
-                cand,
-                segments,
-                &rulebook,
-                model.short_tag,
-            );
-            if let Some(approved) = retry_inference(cancel_token, review)? {
-                final_clips.push(approved);
+            Err(InferenceError::RequestFailed(e)) => {
+                guard.stop();
+                return Err(e);
+            }
+            Err(InferenceError::ServerDied(detail)) => {
+                let budget_hit = guard.watch_exceeded();
+                guard.stop();
+                let explicit_err = if budget_hit {
+                    format!(
+                        "{} at {context} tokens stopped after hitting the 7,500 MB GPU budget",
+                        cand.label
+                    )
+                } else {
+                    format!(
+                        "{} at {context} tokens stopped mid-run (7,500 MB GPU budget): {detail}",
+                        cand.label
+                    )
+                };
+                errors.push(explicit_err.clone());
+                had_midrun_server_death = true;
+                if tier_idx + 1 < tiers.len() {
+                    AppLogger::warn(format!(
+                        "{explicit_err}; falling back to smaller model/context tier..."
+                    ));
+                    continue;
+                }
+                return Err(explicit_err);
             }
         }
     }
 
-    guard.stop();
-    let elapsed_secs = round_n(t0.elapsed().as_secs_f64(), 1);
+    if had_midrun_server_death {
+        return Err(errors.join("; "));
+    }
+
     Ok(ClipEvaluatorOutcome {
-        clips: final_clips,
-        provider: provider_label,
-        window_count: total_win,
-        elapsed_secs,
-        skipped: false,
-        reason: None,
+        clips: Vec::new(),
+        provider: "none".to_string(),
+        window_count: windows.len(),
+        elapsed_secs: round_n(t0.elapsed().as_secs_f64(), 1),
+        skipped: true,
+        reason: Some(if errors.is_empty() {
+            "failed_to_start_llama_server".to_string()
+        } else {
+            errors.join("; ")
+        }),
     })
 }
 
@@ -2083,8 +2890,8 @@ mod tests {
             .collect();
 
         let valid_pick = json!({
-            "start_sec": 11.0,
-            "end_sec": 17.0,
+            "start_line": 1,
+            "end_line": 2,
             "topic_summary": "A joke with setup and punchline",
             "is_stream_tech_or_meta": false,
             "is_minor_or_mundane": false,
@@ -2097,7 +2904,7 @@ mod tests {
 
         let clip = build_llm_clip(&valid_pick, &win, &segs, 60.0, "en", true, 3, "Gemma 4 E4B")
             .expect("valid pick should produce a clip");
-        // Snaps exactly to overlapping lines [10, 18], zero artificial padding.
+        // Snaps exactly to lines [1..2] -> [10, 18], zero artificial padding.
         assert_eq!(clip.start_sec, 10.0);
         assert_eq!(clip.end_sec, 18.0);
         assert_eq!(clip.duration_sec, 8.0);
@@ -2106,6 +2913,11 @@ mod tests {
         assert_eq!(clip.id, "llm-10000-18000-3");
         assert_eq!(clip.peak_energy, 0.0);
         assert_eq!(clip.hook_tags, vec!["Gemma 4 E4B"]);
+
+        // Out-of-bounds line IDs rejected cleanly as BadTime
+        let mut bad_line = valid_pick.clone();
+        bad_line["end_line"] = json!(99);
+        assert!(build_llm_clip(&bad_line, &win, &segs, 60.0, "en", true, 0, "Gemma 4 E4B").is_none());
 
         // Gate rejections
         for (field, bad_val) in [
@@ -2189,11 +3001,11 @@ mod tests {
             is_streamer: Some(false),
         }];
         let excludes = vec![(10.0, 30.0), (120.0, 150.0)];
-        let msgs = build_window_messages(&win, "hinglish", true, &excludes, "RULEBOOK");
+        let msgs = build_window_messages(&win, "hinglish", true, &excludes, "RULEBOOK", false);
         let user = msgs[1]["content"].as_str().unwrap();
-        assert!(user.contains("[120-150s]"));
+        assert!(user.contains("[1-1]"));
         assert!(!user.contains("[10-30s]"));
-        assert!(user.contains("[G] sample transcript line"));
+        assert!(user.contains("[1] [G] sample transcript line"));
         assert!(user.contains("LANGUAGE FILTER IS ON"));
 
         assert!(overlaps_any_exclude_range(120.0, 140.0, &excludes)); // 20/20 = 1.00 > 0.35
@@ -2212,12 +3024,10 @@ mod tests {
     }
 
     #[test]
-    fn test_llama_asset_matcher_and_nvidia_parser() {
+    fn test_llama_asset_matcher() {
         assert!(is_llama_cuda_asset_name("llama-b5432-bin-win-cuda-12.4-x64.zip"));
         assert!(!is_llama_cuda_asset_name("llama-b-bin-win-cuda-12.4-x64.zip"));
         assert!(!is_llama_cuda_asset_name("llama-b5432-bin-win-vulkan-x64.zip"));
-        assert_eq!(parse_nvidia_free_vram_mib("6144\n"), Some(6144 * 1024 * 1024));
-        assert_eq!(parse_nvidia_free_vram_mib("not-a-number"), None);
     }
 
     #[test]
@@ -2267,12 +3077,17 @@ mod tests {
 
     #[test]
     fn test_context_options_respect_memory_and_model() {
-        assert_eq!(context_options(6800 * MIB, true).next(), Some(90112));
-        assert_eq!(context_options(6700 * MIB, true).next(), Some(81920));
-        assert_eq!(context_options(6400 * MIB, true).next(), Some(65536));
-        assert_eq!(context_options(5632 * MIB, true).next(), Some(8192));
-        assert_eq!(context_options(7000 * MIB, false).next(), Some(16384));
-        assert!(transcript_char_limit(90112) > transcript_char_limit(16384));
+        assert_eq!(
+            context_options(5_200_000_000, true, "f16").collect::<Vec<_>>(),
+            [16384, 8192]
+        );
+        assert_eq!(
+            context_options(PRIMARY_MIN_FREE_VRAM_BYTES, true, "q8_0").next(),
+            Some(8192)
+        );
+        assert_eq!(context_options(4_000_000_000, true, "q8_0").next(), None);
+        assert_eq!(context_options(4_000_000_000, false, "q8_0").next(), Some(16384));
+        assert!(transcript_char_limit(16384) > transcript_char_limit(8192));
     }
 
     #[test]
@@ -2281,7 +3096,7 @@ mod tests {
             let start = i as f64 + if i >= 9 { 6.0 } else { 0.0 };
             mk_seg(i, start, start + 1.0, "line", None)
         }).collect();
-        let windows = build_transcript_windows(&segments, 100.0, 220, 60.0);
+        let windows = build_transcript_windows(&segments, 100.0, 160, 60.0);
         assert_eq!(windows[0].len(), 9);
         assert_eq!(windows[1][0].start, 15.0);
         for seg in segments {
@@ -2296,10 +3111,24 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(req.len(), 10);
+        assert_eq!(req[0], "start_line");
+        assert_eq!(req[1], "end_line");
+        assert_eq!(req[2], "topic_summary");
+        assert!(!req.iter().any(|v| v == "score" || v == "reason"));
 
         let rev = review_schema();
         let rev_req = rev["required"].as_array().unwrap();
         assert_eq!(rev_req.len(), 5);
+        assert_eq!(rev_req[0], "what_literally_happens");
+        assert!(!rev_req.iter().any(|v| v == "final_score"));
+
+        let batch = batch_review_schema(3);
+        let b_req = batch["properties"]["reviews"]["items"]["required"]
+            .as_array()
+            .unwrap();
+        assert_eq!(b_req.len(), 6);
+        assert_eq!(b_req[0], "id");
+        assert_eq!(b_req[1], "what_literally_happens");
     }
 
     #[test]
@@ -2314,6 +3143,9 @@ mod tests {
         let segs: Vec<Segment> =
             serde_json::from_value(parsed["segments"].clone()).expect("parse segments");
         let total = parsed["total_duration"].as_f64().unwrap_or(0.0);
+        use crate::core::clip_scorer::{convert_segments_to_hinglish, split_and_filter_segments_by_language};
+        let segs = split_and_filter_segments_by_language(&convert_segments_to_hinglish(&segs), "hinglish", true);
+        eprintln!("Testing {} filtered segments", segs.len());
         let outcome = run_clip_selector(
             &segs,
             total,

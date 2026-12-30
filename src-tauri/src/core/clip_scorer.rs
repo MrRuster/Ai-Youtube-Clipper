@@ -319,7 +319,25 @@ const STRONG_ENGLISH_FILTER_WORDS: &[&str] = &[
     "win", "lose", "love", "hate", "like", "give", "make", "see", "hear", "come", "take",
     "guys", "dude", "parameters", "require", "holding", "northern", "southern", "extraction", "bravo",
     "copy", "stand", "zone", "squad", "over", "under", "across", "around", "against",
+    "car", "house", "police", "cops", "money", "cash", "gold", "jewelry", "gun", "doctor", "meds",
+    "driver", "crazy", "fuck", "fucking", "motherfucker", "shit", "bullshit", "damn", "bitch",
+    "sharpness", "delay", "screen", "stream", "frame", "quality", "camera", "character", "city",
+    "robbery", "escape", "door", "window", "phone", "water", "food", "friend", "people", "world",
+    "time", "wrong", "right", "left", "good", "small", "first", "last", "next", "back", "down",
+    "sorry", "welcome", "morning", "evening", "today", "tomorrow", "yesterday", "minutes",
+    "seconds", "hours", "problem", "issue", "error", "setting", "settings", "filter",
+    "audio", "voice", "browser", "system", "memory", "speed", "angle", "minute", "moment",
+    "story", "scene", "trailer", "bathroom", "hospital", "store", "bank", "truck", "road",
+    "street", "boat", "island", "fire", "blood", "alive", "danger", "safe", "plan", "deal",
+    "promise", "paramedic", "security", "guard", "crew", "team", "family", "sister", "brother",
+    "mother", "father", "wife", "husband", "baby", "data", "value", "values", "normal", "blurry",
+    "notice", "noticed", "progress", "progressing", "hurt", "scared", "annoying", "frustrated",
+    "shocking", "ridiculous", "hypothetically", "someone", "anyone",
 ];
+
+fn is_non_latin_alpha(c: char) -> bool {
+    c.is_alphabetic() && (c as u32) > 0x024F
+}
 
 fn normalize_filter_token(raw: &str) -> String {
     raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && !is_devanagari_char(c))
@@ -515,8 +533,118 @@ pub fn split_and_filter_segments_by_language(
             continue;
         }
 
-        let langs = assign_smoothed_token_langs(&tokens, target_lang);
+        let seg_has_devanagari = tokens.iter().any(|t| t.chars().any(is_devanagari_char));
+        let strict_devanagari = require_devanagari || (target_lang == TokenLang::Hindi && seg_has_devanagari);
         let n = tokens.len();
+
+        if strict_devanagari {
+            // Raw Devanagari marks Hindi words precisely while Latin letters mark English words.
+            // Keep contiguous Devanagari (+ attached digits/punct) spans and drop every English word.
+            let mut i = 0;
+            while i < n {
+                let allowed = |tok: &str| {
+                    tok.chars().any(is_devanagari_char) || !tok.chars().any(|c| c.is_alphabetic())
+                };
+                if !allowed(&tokens[i]) {
+                    i += 1;
+                    continue;
+                }
+                let span_start = i;
+                while i < n && allowed(&tokens[i]) {
+                    i += 1;
+                }
+                let span_end = i;
+                if !tokens[span_start..span_end]
+                    .iter()
+                    .any(|t| t.chars().any(is_devanagari_char))
+                {
+                    continue;
+                }
+                let joined_text = tokens[span_start..span_end].join(" ").trim().to_string();
+                if joined_text.is_empty() {
+                    continue;
+                }
+                let sub_start = word_items[span_start].start.max(seg.start);
+                let sub_end = word_items[span_end - 1].end.max(sub_start);
+                let sub_words = if !seg.words.is_empty() {
+                    word_items[span_start..span_end].to_vec()
+                } else {
+                    Vec::new()
+                };
+                out.push(Segment {
+                    id: next_id,
+                    start: sub_start,
+                    end: sub_end,
+                    start_formatted: format_hms(sub_start),
+                    end_formatted: format_hms(sub_end),
+                    text: joined_text,
+                    words: sub_words,
+                    is_streamer: seg.is_streamer,
+                    streamer_score: seg.streamer_score,
+                });
+                next_id += 1;
+            }
+            continue;
+        }
+
+        if target_lang == TokenLang::English {
+            // Drop any Devanagari or other non-Latin script token cleanly in English mode.
+            let mut i = 0;
+            while i < n {
+                let is_foreign_script = |tok: &str| {
+                    tok.chars().any(is_devanagari_char) || tok.chars().any(is_non_latin_alpha)
+                };
+                if is_foreign_script(&tokens[i]) {
+                    i += 1;
+                    continue;
+                }
+                let span_start = i;
+                while i < n && !is_foreign_script(&tokens[i]) {
+                    i += 1;
+                }
+                let span_tokens: Vec<String> = tokens[span_start..i].to_vec();
+                let langs = assign_smoothed_token_langs(&span_tokens, TokenLang::English);
+                let mut k = 0;
+                while k < span_tokens.len() {
+                    let cur_lang = langs[k];
+                    let sub_s = k;
+                    while k < span_tokens.len() && langs[k] == cur_lang {
+                        k += 1;
+                    }
+                    if cur_lang == TokenLang::Hindi {
+                        continue;
+                    }
+                    let joined_text = span_tokens[sub_s..k].join(" ").trim().to_string();
+                    if joined_text.is_empty() {
+                        continue;
+                    }
+                    let g_s = span_start + sub_s;
+                    let g_e = span_start + k;
+                    let sub_start = word_items[g_s].start.max(seg.start);
+                    let sub_end = word_items[g_e - 1].end.max(sub_start);
+                    let sub_words = if !seg.words.is_empty() {
+                        word_items[g_s..g_e].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    out.push(Segment {
+                        id: next_id,
+                        start: sub_start,
+                        end: sub_end,
+                        start_formatted: format_hms(sub_start),
+                        end_formatted: format_hms(sub_end),
+                        text: joined_text,
+                        words: sub_words,
+                        is_streamer: seg.is_streamer,
+                        streamer_score: seg.streamer_score,
+                    });
+                    next_id += 1;
+                }
+            }
+            continue;
+        }
+
+        let langs = assign_smoothed_token_langs(&tokens, target_lang);
 
         let mut i = 0;
         while i < n {
@@ -1996,6 +2124,23 @@ mod tests {
 
         let off = split_and_filter_segments_by_language(&segs, "hi", false);
         assert_eq!(off.len(), 2);
+
+        // Mixed Hindi/English before transliteration drops every English word in hi & hinglish
+        let mixed_dev = vec![make_seg(3, 0.0, 10.0, "अरे भाई GPU sharpness check करो!")];
+        let hi_strict = split_and_filter_segments_by_language(&mixed_dev, "hi", true);
+        assert!(hi_strict.iter().all(|s| !s.text.contains("GPU") && !s.text.contains("sharpness") && !s.text.contains("check")));
+        assert!(hi_strict.iter().any(|s| s.text.contains("भाई")));
+
+        let hinglish_strict = convert_segments_to_hinglish(&split_and_filter_segments_by_language(&mixed_dev, "hinglish", true));
+        assert!(hinglish_strict.iter().all(|s| !s.text.contains("GPU") && !s.text.contains("sharpness") && !s.text.contains("check")));
+        assert!(hinglish_strict.iter().any(|s| s.text.contains("bhai")));
+
+        // English mode strips Devanagari and non-Latin scripts cleanly
+        let mixed_en = vec![make_seg(4, 0.0, 10.0, "Okay bro तो भाई look at this Привет")];
+        let en_strict = split_and_filter_segments_by_language(&mixed_en, "en", true);
+        assert!(en_strict.iter().all(|s| !s.text.contains("भाई") && !s.text.contains("Привет")));
+        assert!(en_strict.iter().any(|s| s.text.contains("Okay")));
+        assert!(en_strict.iter().any(|s| s.text.contains("look")));
     }
 
     #[test]

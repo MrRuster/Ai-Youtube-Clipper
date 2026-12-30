@@ -304,30 +304,21 @@ static CACHED_SYSTEM_PYTHON: OnceLock<Option<PathBuf>> = OnceLock::new();
 fn score_python_executable(python_exe: &Path) -> u32 {
     let mut cmd = Command::new(python_exe);
     let probe_script = concat!(
-        "import importlib.util as u\n",
+        "import importlib.util as u, sys, pathlib\n",
+        "sys.modules['torch'] = None  # no conversion backends needed for inference\n",
         "fw = u.find_spec('faster_whisper') is not None\n",
         "ort = u.find_spec('onnxruntime') is not None\n",
-        "tr = u.find_spec('transformers') is not None\n",
-        "bnb = u.find_spec('bitsandbytes') is not None\n",
-        "cuda = False\n",
-        "if u.find_spec('torch') is not None:\n",
+        "score = 1 + 10 * fw + 10 * ort\n",
+        "if fw and ort and u.find_spec('ctranslate2') is not None:\n",
         "    try:\n",
-        "        import torch\n",
-        "        cuda = bool(torch.cuda.is_available())\n",
-        "    except Exception:\n",
-        "        cuda = False\n",
-        "score = 1\n",
-        "if fw and ort and tr and cuda:\n",
-        "    score = 100 + (10 if bnb else 0)\n",
-        "elif cuda:\n",
-        "    score = 60 + (10 if (fw and ort) else 0)\n",
-        "elif fw and ort and tr:\n",
-        "    score = 30\n",
-        "elif fw and ort:\n",
-        "    score = 20\n",
+        "        import ctranslate2\n",
+        "        if ctranslate2.get_cuda_device_count(): score = 110\n",
+        "    except Exception: pass\n",
+        "tag = 'cp%d%d-' % sys.version_info[:2]\n",
+        "if score == 110 and any(tag in f.read_text() for f in pathlib.Path(sys.argv[1]).glob('onnxruntime_gpu-*.dist-info/WHEEL')): score += 1\n",
         "print(score)\n",
     );
-    cmd.args(["-c", probe_script])
+    cmd.args(["-c", probe_script]).arg(resolve_data_dir().join("speaker_gpu"))
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
     apply_bin_env(&mut cmd);
@@ -344,7 +335,7 @@ fn score_python_executable(python_exe: &Path) -> u32 {
 }
 
 /// Discovers the best usable Python 3 interpreter on the host (excluding Windows Store aliases).
-/// Prefers an interpreter with CUDA-enabled PyTorch + faster-whisper + transformers + bitsandbytes
+/// Prefers an interpreter with CUDA-enabled CTranslate2 + faster-whisper + onnxruntime
 /// so multi-Python Windows machines never silently fall back to a CPU-only Python earlier on PATH.
 pub fn resolve_system_python() -> Option<PathBuf> {
     CACHED_SYSTEM_PYTHON
@@ -426,8 +417,8 @@ pub fn resolve_system_python() -> Option<PathBuf> {
                 if replace {
                     best = Some((score, cand));
                 }
-                if score >= 110 {
-                    // Ideal CUDA + faster-whisper + onnxruntime + transformers + bitsandbytes interpreter found.
+                if score >= 111 {
+                    // Ideal CUDA + faster-whisper + onnxruntime interpreter found.
                     break;
                 }
             }
@@ -474,6 +465,17 @@ pub fn python_command() -> Command {
     let bin = resolve_python().unwrap_or_else(|| PathBuf::from(python_exe_name()));
     let mut cmd = Command::new(bin);
     apply_bin_env(&mut cmd);
+    cmd.envs([("OMP_NUM_THREADS", "2"), ("OPENBLAS_NUM_THREADS", "1"),
+        ("MKL_NUM_THREADS", "2"), ("PYTHONDONTWRITEBYTECODE", "1")]);
+    // Append the private CUDA 12 libraries installed with llama.cpp so clean PCs fall back
+    // without downgrading a newer system CUDA 12.x runtime (e.g. cublas64_12.dll).
+    if let Some(cuda) = super::clip_evaluator::cuda_runtime_dir() {
+        let mut paths: Vec<PathBuf> = std::env::split_paths(&env_path_with_bin_dir()).collect();
+        if !paths.contains(&cuda) {
+            paths.push(cuda);
+        }
+        if let Ok(path) = std::env::join_paths(paths) { cmd.env("PATH", path); }
+    }
     cmd.env("CLIPDIVE_DATA_DIR", resolve_data_dir());
     cmd.env("CLIPDIVE_MODELS_DIR", resolve_models_dir());
     cmd
@@ -563,110 +565,177 @@ pub fn start_background_tool_setup(app: AppHandle) {
     }
 
     thread::spawn(move || {
-        let dir = bin_dir();
-        let missing_ffmpeg = resolve_ffmpeg().is_none();
-        let missing_ffprobe = resolve_ffprobe().is_none();
-        let missing_ytdlp = resolve_ytdlp().is_none();
-        let need_python_env = !has_usable_python_env();
-        let speaker_runtime = resolve_data_dir().join("speaker_gpu");
-        let need_speaker_gpu = (!speaker_runtime.join("onnxruntime").is_dir()
-            || !speaker_runtime.join("nvidia/cudnn/bin/cudnn64_9.dll").is_file())
-            && crate::core::whisper_worker::probe_gpu_status().vendor
-                == crate::core::whisper_worker::GpuVendor::Nvidia;
-
-        if !missing_ffmpeg && !missing_ffprobe && !missing_ytdlp && !need_python_env && !need_speaker_gpu {
-            mark_finished(None, false);
-            return;
-        }
-
-        if missing_ffmpeg || missing_ffprobe || missing_ytdlp {
-            if !try_writable_dir(&dir) {
-                AppLogger::warn(format!(
-                    "Tool setup skipped: portable bin directory is not writable ({})",
-                    dir.display()
-                ));
-            } else {
-                cleanup_stale_part_files(&dir);
-
-                let mut missing_labels: Vec<&str> = Vec::new();
-                if missing_ffmpeg {
-                    missing_labels.push("ffmpeg.exe");
-                }
-                if missing_ffprobe {
-                    missing_labels.push("ffprobe.exe");
-                }
-                if missing_ytdlp {
-                    missing_labels.push("yt-dlp.exe");
-                }
-
-                AppLogger::info(format!(
-                    "Auto-installing missing media tools ({}) into {}",
-                    missing_labels.join(", "),
-                    dir.display()
-                ));
-
-                let agent = build_http_agent();
-
-                // 1. FFmpeg & FFprobe (single BtbN LGPL ZIP archive)
-                if missing_ffmpeg || missing_ffprobe {
-                    let label = match (missing_ffmpeg, missing_ffprobe) {
-                        (true, true) => "FFmpeg & FFprobe",
-                        (true, false) => "FFmpeg",
-                        (false, true) => "FFprobe",
-                        _ => "FFmpeg",
-                    };
-                    if let Err(err) = install_ffmpeg_bundle(
-                        &agent,
-                        &app,
-                        &dir,
-                        missing_ffmpeg,
-                        missing_ffprobe,
-                    ) {
-                        AppLogger::warn(format!("Auto-setup for {} failed: {}", label, err));
-                    } else {
-                        reset_ffmpeg_encoder_cache();
-                    }
-                }
-
-                // 2. yt-dlp.exe
-                if missing_ytdlp {
-                    if let Err(err) = install_ytdlp(&agent, &app, &dir) {
-                        AppLogger::warn(format!("Auto-setup for yt-dlp failed: {}", err));
-                    }
-                }
-            }
-        }
-
-        if need_python_env {
-            if let Err(err) = install_python_venv(&app) {
-                AppLogger::warn(format!("Background Python environment setup issue: {}", err));
-            }
-        }
-
-        if need_speaker_gpu {
-            // Isolate the GPU wheel from faster-whisper's CPU ONNX dependency.
-            let mut install = python_command();
-            install.args(["-m", "pip", "install", "--disable-pip-version-check",
-                "--no-deps", "--only-binary=:all:", "--target"])
-                .arg(&speaker_runtime)
-                .args(["onnxruntime-gpu==1.32.0", "nvidia-cudnn-cu13==9.29.0.40"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            apply_low_priority_no_window(&mut install);
-            let result = install.spawn().and_then(|mut child| {
-                let _ = crate::core::job_object::assign_child_to_app_job(&child);
-                child.wait()
-            });
-            if !result.is_ok_and(|status| status.success()) {
-                AppLogger::warn("GPU speaker runtime unavailable. Speaker detection may be skipped.".to_string());
-            }
-        }
+        setup_tools(Some(&app));
         mark_finished(Some(&app), true);
         AppLogger::info("Background tool & environment setup finished.");
     });
 }
 
-fn install_python_venv(app: &AppHandle) -> Result<(), String> {
+fn setup_tools(app: Option<&AppHandle>) {
+    let dir = bin_dir();
+    let missing_ffmpeg = resolve_ffmpeg().is_none();
+    let missing_ffprobe = resolve_ffprobe().is_none();
+    let missing_ytdlp = resolve_ytdlp().is_none();
+    let speaker_runtime = resolve_data_dir().join("speaker_gpu");
+    // Fresh NVIDIA setups use matching Python and cuDNN wheels independently
+    // of any interpreters that happen to be on the user's PATH.
+    let fresh_install = app.is_none() && !speaker_runtime.join("onnxruntime").is_dir()
+        && !venv_python_path().is_file()
+        && crate::core::whisper_worker::probe_gpu_status().vendor
+            == crate::core::whisper_worker::GpuVendor::Nvidia;
+    let need_python_env = fresh_install || !has_usable_python_env();
+    let need_speaker_gpu = (!speaker_runtime.join("onnxruntime").is_dir()
+        || !speaker_runtime.join("nvidia/cudnn/bin/cudnn64_9.dll").is_file())
+        && crate::core::whisper_worker::probe_gpu_status().vendor
+            == crate::core::whisper_worker::GpuVendor::Nvidia;
+
+    if !missing_ffmpeg && !missing_ffprobe && !missing_ytdlp && !need_python_env && !need_speaker_gpu {
+        return;
+    }
+
+    if missing_ffmpeg || missing_ffprobe || missing_ytdlp {
+        if !try_writable_dir(&dir) {
+            AppLogger::warn(format!(
+                "Tool setup skipped: portable bin directory is not writable ({})",
+                dir.display()
+            ));
+        } else {
+            cleanup_stale_part_files(&dir);
+
+            let mut missing_labels: Vec<&str> = Vec::new();
+            if missing_ffmpeg {
+                missing_labels.push("ffmpeg.exe");
+            }
+            if missing_ffprobe {
+                missing_labels.push("ffprobe.exe");
+            }
+            if missing_ytdlp {
+                missing_labels.push("yt-dlp.exe");
+            }
+
+            AppLogger::info(format!(
+                "Auto-installing missing media tools ({}) into {}",
+                missing_labels.join(", "),
+                dir.display()
+            ));
+
+            let agent = build_http_agent();
+
+            // 1. FFmpeg & FFprobe (single BtbN LGPL ZIP archive)
+            if missing_ffmpeg || missing_ffprobe {
+                let label = match (missing_ffmpeg, missing_ffprobe) {
+                    (true, true) => "FFmpeg & FFprobe",
+                    (true, false) => "FFmpeg",
+                    (false, true) => "FFprobe",
+                    _ => "FFmpeg",
+                };
+                if let Err(err) = install_ffmpeg_bundle(
+                    &agent,
+                    app,
+                    &dir,
+                    missing_ffmpeg,
+                    missing_ffprobe,
+                ) {
+                    AppLogger::warn(format!("Auto-setup for {} failed: {}", label, err));
+                } else {
+                    reset_ffmpeg_encoder_cache();
+                }
+            }
+
+            // 2. yt-dlp.exe
+            if missing_ytdlp {
+                if let Err(err) = install_ytdlp(&agent, app, &dir) {
+                    AppLogger::warn(format!("Auto-setup for yt-dlp failed: {}", err));
+                }
+            }
+        }
+    }
+
+    if need_python_env {
+        if let Err(err) = install_python_venv(app) {
+            eprintln!("Python environment setup failed: {err}");
+            AppLogger::warn(format!("Python environment setup issue: {}", err));
+            return;
+        }
+    }
+
+    if need_speaker_gpu {
+        // Isolate the GPU wheel from faster-whisper's CPU ONNX dependency.
+        if app.is_none() { println!("Installing GPU speaker dependencies..."); }
+        let mut install = python_command();
+        install.args(["-m", "pip", "install", "--disable-pip-version-check",
+            "--upgrade", "--no-deps", "--only-binary=:all:", "--target"])
+            .arg(&speaker_runtime)
+            .args(["onnxruntime-gpu==1.23.2", "nvidia-cudnn-cu12==9.10.2.21", "nvidia-cufft-cu12>=11,<12"])
+            .stdout(Stdio::null());
+        if app.is_some() { install.stderr(Stdio::null()); }
+        apply_low_priority_no_window(&mut install);
+        let result = install.spawn().and_then(|mut child| {
+            let _ = crate::core::job_object::assign_child_to_app_job(&child);
+            child.wait()
+        });
+        if !result.is_ok_and(|status| status.success()) {
+            AppLogger::warn("GPU speaker runtime unavailable. Speaker detection may be skipped.".to_string());
+        }
+    }
+}
+
+// The NuGet runtime is private to ClipDive and does not modify system Python or PATH.
+fn install_private_python() -> Result<PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    let root = get_app_data_dir().ok_or("Missing application data directory")?;
+    let dest = root.join("python-3.12.10");
+    let exe = dest.join("python.exe");
+    if exe.is_file() { return Ok(exe); }
+    println!("Installing private Python 3.12...");
+    let archive = root.join("python.nupkg.part");
+    download_to_part(&build_http_agent(),
+        "https://api.nuget.org/v3-flatcontainer/python/3.12.10/python.3.12.10.nupkg",
+        &archive, |_, _| {})?;
+    let bytes = std::fs::read(&archive).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(archive);
+    if Sha256::digest(&bytes).iter().map(|b| format!("{b:02X}")).collect::<String>() != "0EB85C2DFCCCCF1B17352DE4C397F69194035B7D37149EACC16F1147D93DE3B8" {
+        return Err("Python download failed integrity verification".into());
+    }
+    let stage = root.join("python-3.12.10.partial");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let Some(path) = entry.enclosed_name() else { continue };
+        let Ok(relative) = path.strip_prefix("tools") else { continue };
+        if entry.is_dir() { continue; }
+        let target = stage.join(relative);
+        std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
+        let mut file = File::create(target).map_err(|e| e.to_string())?;
+        std::io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(stage, dest).map_err(|e| e.to_string())?;
+    Ok(exe)
+}
+
+pub fn prepare_runtime() -> Result<(), String> {
+    println!("Checking media tools and Python...");
+    setup_tools(None);
+    if resolve_ffmpeg().is_none() || resolve_ffprobe().is_none() || resolve_ytdlp().is_none() {
+        return Err("Media tools incomplete. Check your connection and retry setup.".into());
+    }
+    if !has_usable_python_env() { return Err("Python worker setup failed.".into()); }
+    let nvidia = crate::core::whisper_worker::probe_gpu_status().vendor
+        == crate::core::whisper_worker::GpuVendor::Nvidia;
+    if nvidia { super::clip_evaluator::prepare_models()?; }
+    let workers = crate::core::whisper_worker::resolve_worker_script();
+    let mut cmd = python_command();
+    cmd.arg("-u").arg(workers.with_file_name("prepare_models.py"));
+    if nvidia { cmd.arg("--cuda"); }
+    apply_low_priority_no_window(&mut cmd);
+    if !cmd.status().map_err(|e| e.to_string())?.success() {
+        return Err("Speech model preparation failed. See installer details and retry.".into());
+    }
+    println!("ClipDive components verified.");
+    Ok(())
+}
+
+fn install_python_venv(app: Option<&AppHandle>) -> Result<(), String> {
     let venv_root = venv_dir();
     let venv_py = venv_python_path_in(&venv_root);
     let mut last_at = Instant::now();
@@ -683,9 +752,11 @@ fn install_python_venv(app: &AppHandle) -> Result<(), String> {
     );
 
     if !venv_py.is_file() {
-        let base_py = resolve_system_python().ok_or_else(|| {
-            "No Python 3.11+ interpreter found on system. Please install Python 3.11+ so ClipDive can create its local .venv automatically.".to_string()
-        })?;
+        let base_py = if app.is_none() {
+            install_private_python()?
+        } else {
+            resolve_system_python().ok_or("Install Python 3.11+ or run ClipDive setup.")?
+        };
 
         AppLogger::info(format!(
             "Creating local Python virtual environment at {} using {}",
@@ -1003,7 +1074,7 @@ where
 }
 
 fn emit_throttled_progress(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     tool: &str,
     pct: f32,
     status: &str,
@@ -1018,10 +1089,11 @@ fn emit_throttled_progress(
     {
         return;
     }
+    if app.is_none() { println!("{status} ({clamped:.0}%)"); }
     *last_emit_at = Instant::now();
     *last_emit_pct = clamped;
     set_setup_state(
-        Some(app),
+        app,
         ToolsSetupProgressPayload {
             active: true,
             current_tool: tool.to_string(),
@@ -1143,7 +1215,7 @@ fn extract_matching_binaries_from_zip(
 
 fn install_ffmpeg_bundle(
     agent: &ureq::Agent,
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     dir: &Path,
     need_ffmpeg: bool,
     need_ffprobe: bool,
@@ -1246,7 +1318,7 @@ fn install_ffmpeg_bundle(
     res
 }
 
-fn install_ytdlp(agent: &ureq::Agent, app: &AppHandle, dir: &Path) -> Result<(), String> {
+fn install_ytdlp(agent: &ureq::Agent, app: Option<&AppHandle>, dir: &Path) -> Result<(), String> {
     let mut last_at = Instant::now();
     let mut last_pct = -1.0f32;
     emit_throttled_progress(

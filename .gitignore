@@ -40,6 +40,7 @@ Thumbs.db
 for gemini.txt
 /ChatGPT chat logs.txt
 /Gemini chat history.txt
+/launch.bat
 
 # Local credentials and signing keys
 .env

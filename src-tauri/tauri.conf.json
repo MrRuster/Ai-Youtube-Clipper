@@ -33,10 +33,12 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "MRRUSTER",
     "targets": ["nsis"],
     "licenseFile": "../LICENSE",
     "windows": {
       "nsis": {
+        "installerHooks": "packaging/identity.nsh",
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico",
         "headerImage": "icons/setup-header.bmp",

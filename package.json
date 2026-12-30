@@ -8,6 +8,8 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
+    "setup:local": "powershell.exe -NoProfile -File src-tauri/packaging/build-identity.ps1 -LocalSetup",
+    "setup:signed": "powershell.exe -NoProfile -File src-tauri/packaging/build-identity.ps1",
     "tauri": "tauri"
   },
   "dependencies": {

@@ -66,13 +66,15 @@ Choose Lime or Dark Mode, switch between top and side navigation, and check for 
 
 | Feature | What you need |
 | --- | --- |
-| Installation | Windows 10 or 11 (64-bit), WebView2 and Python 3.11+ with compatible packages |
+| Installation | Windows 10 (build 19041 or newer) or Windows 11, 64-bit, with WebView2 |
 | AI highlights | NVIDIA CUDA GPU. Allow about 5.5 GiB of free video memory for the main model or 3.75 GiB for the compact model. |
 | GPU transcription | Compatible CUDA libraries on NVIDIA, or a supported AMD speech backend |
-| Speaker identification | NVIDIA CUDA 13 with cuBLAS or a configured DirectML provider. NVIDIA setup downloads about 570 MB for ONNX Runtime and cuDNN. |
+| Speaker identification | NVIDIA GPU with a compatible driver or a configured DirectML provider. |
 | Video export | NVIDIA NVENC or AMD AMF hardware encoding |
 
-**First launch** downloads missing tools and models. Allow about 5 GB for the main highlight model or 3.15 GB for the compact one, plus space for transcription models and media. Online imports, remote video exports, and update checks need internet access.
+**Windows setup** needs internet access. On NVIDIA systems it prepares the media tools, speech models, speaker recognition and both Gemma models during installation. Allow at least 20 GB of free space for a fresh setup, plus room for recordings. Online imports and remote video exports still need internet access.
+
+**Building on Windows** requires the Windows SDK, Node.js, Rust and the Visual Studio C++ build tools. Use `npm run tauri -- dev` for development. For local testing with Windows Developer Mode enabled, run `npm run setup:local`. For distribution, use `npm run setup:signed -- -Thumbprint <certificate-thumbprint>` with a trusted code-signing certificate. The local installer does not change Windows security settings.
 
 ## License
 
@@ -85,9 +87,9 @@ ClipDive is licensed under the [MIT License](LICENSE).
 ClipDive relies on the following open-source tools, models, and fonts (each remains governed by its own license):
 
 - **Gemma 4 (`gemma-4-E4B-it` / `gemma-4-E2B-it`)** — Base models by **Google** (`google/gemma-4-E4B-it`, `google/gemma-4-E2B-it`), GGUF quantizations by **Unsloth** ([`unsloth`](https://huggingface.co/unsloth)) — [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) (downloaded on demand, unmodified).
-- **WeSpeaker ResNet34 ONNX (`wespeaker_en_voxceleb_resnet34_LM.onnx`)** — Pretrained speaker-embedding weights by **WeSpeaker** ([`wenet-e2e/wespeaker`](https://github.com/wenet-e2e/wespeaker)), converted and packaged in ONNX format by **`k2-fsa/sherpa-onnx`** ([`k2-fsa/sherpa-onnx`](https://github.com/k2-fsa/sherpa-onnx)) — weights under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), code/packaging under [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) (downloaded on demand, unmodified; upstream authors do not endorse or sponsor this software).
+- **WeSpeaker ResNet34 ONNX (`wespeaker_en_voxceleb_resnet34_LM.onnx`)** — Pretrained speaker-embedding weights by **WeSpeaker** ([`wenet-e2e/wespeaker`](https://github.com/wenet-e2e/wespeaker)), converted and packaged in ONNX format by **`k2-fsa/sherpa-onnx`** ([`k2-fsa/sherpa-onnx`](https://github.com/k2-fsa/sherpa-onnx)) — weights under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), code/packaging under [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) (unmodified; upstream authors do not endorse or sponsor this software).
 - **Whisper & `faster-whisper`** — Speech recognition models by **OpenAI** and CTranslate2 conversions by [Mobius Labs (Turbo)](https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo) and **Systran** ([`SYSTRAN/faster-whisper`](https://github.com/SYSTRAN/faster-whisper)) — MIT License.
-- **`llama.cpp`** — Official runtime by [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) — MIT License (downloaded on demand).
+- **`llama.cpp`** — Official runtime by [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) — MIT License.
 - **FFmpeg & FFprobe** — Media builds by [`BtbN/FFmpeg-Builds`](https://github.com/BtbN/FFmpeg-Builds) / [`ffmpeg.org`](https://ffmpeg.org) — LGPL v2.1+.
 - **`yt-dlp`** — [`yt-dlp/yt-dlp`](https://github.com/yt-dlp/yt-dlp) — source under the Unlicense. The Windows executable includes GPLv3+ components. [License details](https://github.com/yt-dlp/yt-dlp#license)
 - **Inter Font** — Copyright 2020 The Inter Project Authors ([`rsms/inter`](https://github.com/rsms/inter)) — SIL Open Font License 1.1.

@@ -1,7 +1,7 @@
 ClipDive - Third-Party Notices & Attributions
 =======================================================
 
-ClipDive is licensed under the MIT License (Copyright (c) 2026 MRUSTER).
+ClipDive is licensed under the MIT License (Copyright (c) 2026 MRRUSTER).
 See LICENSE for the full terms. Third-party libraries, tools, models,
 and font assets below remain subject to their respective licenses.
 

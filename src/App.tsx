@@ -247,6 +247,8 @@ export function App() {
   const [relookProgress, setRelookProgress] = useState(0);
   const [relookStatus, setRelookStatus] = useState("");
   const [clipsExhausted, setClipsExhausted] = useState(false);
+  const [clipSelectionError, setClipSelectionError] = useState<string | null>(null);
+  const [clipSelectionNote, setClipSelectionNote] = useState<string | null>(null);
   const [reviewedClipIds, setReviewedClipIds] = useState<Set<string>>(() => new Set());
   const [reviewedCustomClipIds, setReviewedCustomClipIds] = useState<Set<string>>(() => new Set());
   const [newlyAddedClipIds, setNewlyAddedClipIds] = useState<Set<string>>(() => new Set());
@@ -676,12 +678,13 @@ export function App() {
 
       switch (p.kind) {
         case "stage_update": {
-          const nextPhase =
-            p.stage === "downloading"
-              ? "Downloading Audio"
-              : p.stage === "analyzing_audio"
-                ? "Analyzing Peaks"
-                : "Processing";
+          const nextPhase = ({
+            downloading: "Downloading Audio",
+            analyzing_audio: "Analyzing Peaks",
+            speakers: "Identifying Speakers",
+            highlights: "Finding Highlights",
+            review: "Reviewing Clips",
+          } as Record<string, string>)[p.stage] ?? "Processing";
           const cur = pendingProgressRef.current ?? {};
           const prevPhaseChanged = cur.phaseLabel !== undefined && cur.phaseLabel !== nextPhase;
           const clampedPct = Math.min(100, Math.max(0, p.progress));
@@ -708,20 +711,15 @@ export function App() {
         }
         case "acoustic_peaks": {
           setPeaks(p.peaks);
-          pendingProgressRef.current = {
-            phaseLabel: "Transcribing",
-            progressPct: 0,
-            statusText: "Preparing GPU transcription...",
-          };
-          flushPipelineBuffer();
           break;
         }
         case "whisper_status": {
           const cur = pendingProgressRef.current ?? {};
+          const previousPct = cur.phaseLabel === "Transcribing" ? cur.progressPct ?? 0 : 0;
           pendingProgressRef.current = {
             ...cur,
             phaseLabel: "Transcribing",
-            progressPct: Math.max(cur.progressPct ?? 0, Math.min(100, Math.max(0, p.progress))),
+            progressPct: Math.max(previousPct, Math.min(100, Math.max(0, p.progress))),
             statusText: p.message,
           };
           schedulePipelineFlush();
@@ -773,6 +771,7 @@ export function App() {
             }
           }
           flushPipelineBuffer();
+          setFilteredSegments(null);
           setDetectedLanguage(p.detected_language);
           setTranscriptLanguage((cur) => p.detected_language ?? cur);
           setSegments(deduped);
@@ -780,7 +779,22 @@ export function App() {
         }
         case "clips_ready": {
           if (p.selection_error) {
-            pushToast("Highlight scan incomplete", "warning", p.selection_error + " Use AI Relook to retry.");
+            setClipSelectionError(p.selection_error);
+            setClipSelectionNote(null);
+            pushToast(
+              "Highlight scan incomplete",
+              "warning",
+              p.selection_error + " Use AI Relook to retry.",
+              5500
+            );
+          } else if (p.clips.length === 0) {
+            setClipSelectionError(null);
+            setClipSelectionNote(
+              "Highlight scan finished with 0 qualifying clips. Try AI Relook or inspect Logs for details."
+            );
+          } else {
+            setClipSelectionError(null);
+            setClipSelectionNote(null);
           }
           setClips(p.clips);
           break;
@@ -1364,14 +1378,14 @@ export function App() {
   }, [isProcessing, peaks, currentAudioSec]);
 
   const displaySegments = useMemo(() => {
-    if (ignoreOtherLanguage && filteredSegments !== null) {
+    if (ignoreOtherLanguage && !isProcessing && filteredSegments !== null) {
       return filteredSegments;
     }
     if (selectedLanguage === "hinglish") {
       return convertSegmentsToHinglish(segments);
     }
     return segments;
-  }, [segments, selectedLanguage, ignoreOtherLanguage, filteredSegments]);
+  }, [segments, selectedLanguage, ignoreOtherLanguage, isProcessing, filteredSegments]);
 
   const handleToggleIgnoreOtherLanguage = useCallback(
     async (enabled: boolean) => {
@@ -1388,8 +1402,8 @@ export function App() {
             ignoreOtherLanguage: enabled,
           }
         );
-        setFilteredSegments(enabled ? res.segments : null);
         if (!isProcessing) {
+          setFilteredSegments(enabled ? res.segments : null);
           setClips(res.clips);
           setClipsExhausted(false);
         }
@@ -1410,7 +1424,7 @@ export function App() {
   // Re-apply active language filter whenever the language mode or base segments change (after processing completes).
   useEffect(() => {
     if (!ignoreOtherLanguage || isProcessing || segments.length === 0) {
-      if (!ignoreOtherLanguage) {
+      if (!ignoreOtherLanguage || segments.length === 0) {
         setFilteredSegments(null);
       }
       return;
@@ -1493,12 +1507,17 @@ export function App() {
     }
 
     safeStopAudio();
+    if (pipelineFlushTimerRef.current !== null) {
+      window.clearTimeout(pipelineFlushTimerRef.current);
+      pipelineFlushTimerRef.current = null;
+    }
     pendingSegmentsRef.current = [];
     seenSegmentKeysRef.current.clear();
     pendingProgressRef.current = null;
     setActiveSessionId(null);
     setSessionThumbnailUrl(null);
     setThumbnailLoading(false);
+    setVideoTitle("");
     setAudioStreamUrl(null);
     setPipelineError(null);
     setCompletedElapsedSecs(null);
@@ -1511,8 +1530,11 @@ export function App() {
     setTranscriptLanguage(selectedLanguage);
     setPeaks([]);
     setSegments([]);
+    setFilteredSegments(null);
     setClips([]);
     setClipsExhausted(false);
+    setClipSelectionError(null);
+    setClipSelectionNote(null);
     setFindingMoreClips(false);
     setReviewedClipIds(new Set());
     setNewlyAddedClipIds(new Set());
@@ -1559,8 +1581,11 @@ export function App() {
         }
         setTranscriptLanguage(loaded.meta.selected_language ?? loaded.detected_language);
         setSegments(loaded.segments);
+        setFilteredSegments(null);
         setPeaks(loaded.peaks);
         setClips(loaded.clips);
+        setClipSelectionError(null);
+        setClipSelectionNote(null);
         hydrateCustomClipsFromSession(loaded.custom_clips);
         setAudioStreamUrl(loaded.stream_url);
         setActiveSourceUrl(loaded.meta.source_url);
@@ -1643,6 +1668,10 @@ export function App() {
   const handleReprocessClipsAudio = useCallback(async () => {
     if (isProcessing) return;
     safePauseAudio();
+    if (pipelineFlushTimerRef.current !== null) {
+      window.clearTimeout(pipelineFlushTimerRef.current);
+      pipelineFlushTimerRef.current = null;
+    }
     pendingSegmentsRef.current = [];
     seenSegmentKeysRef.current.clear();
     pendingProgressRef.current = null;
@@ -1655,8 +1684,11 @@ export function App() {
     setDetectedLanguage(null);
     setTranscriptLanguage(selectedLanguage);
     setSegments([]);
+    setFilteredSegments(null);
     setClips([]);
     setClipsExhausted(false);
+    setClipSelectionError(null);
+    setClipSelectionNote(null);
     setFindingMoreClips(false);
     setReviewedClipIds(new Set());
     setNewlyAddedClipIds(new Set());
@@ -1702,10 +1734,13 @@ export function App() {
         }
         setTranscriptLanguage(loaded.meta.selected_language ?? loaded.detected_language);
         setSegments(loaded.segments);
+        setFilteredSegments(null);
         setPeaks(loaded.peaks);
         setClips(loaded.clips);
         hydrateCustomClipsFromSession(loaded.custom_clips);
         setClipsExhausted(false);
+        setClipSelectionError(null);
+        setClipSelectionNote(null);
         setFindingMoreClips(false);
         setReviewedClipIds(new Set());
         setNewlyAddedClipIds(new Set());
@@ -1752,29 +1787,48 @@ export function App() {
     setRelookingClips(true);
     setRelookProgress(0);
     setRelookStatus("Starting local GPU LLM clip selection...");
+    setClipSelectionError(null);
+    setClipSelectionNote(null);
     try {
       const res = await invoke<{
         clips: ClipCandidate[];
         provider: string;
         window_count: number;
         elapsed_secs: number;
+        selection_error?: string | null;
       }>("rerun_clip_evaluator", {
         language: selectedLanguage,
         ignoreOtherLanguage,
       });
       setClips(res.clips);
       setClipsExhausted(false);
-      pushToast(
-        "AI Relook Complete",
-        "success",
-        `Selected ${res.clips.length} clip(s) across ${res.window_count} window(s) via ${res.provider} (${res.elapsed_secs.toFixed(1)}s).`,
-        5500
-      );
+      if (res.clips.length === 0) {
+        const detail =
+          res.selection_error?.trim() ||
+          `AI Relook completed across ${res.window_count} window(s) via ${res.provider}, but found 0 qualifying clips. Inspect Logs or try Custom Clips.`;
+        if (res.selection_error?.trim()) {
+          setClipSelectionError(detail);
+          setClipSelectionNote(null);
+        } else {
+          setClipSelectionNote(detail);
+        }
+        pushToast("AI Relook Found No Clips", "warning", detail, 5500);
+      } else {
+        setClipSelectionError(null);
+        setClipSelectionNote(null);
+        pushToast(
+          "AI Relook Complete",
+          "success",
+          `Selected ${res.clips.length} clip(s) across ${res.window_count} window(s) via ${res.provider} (${res.elapsed_secs.toFixed(1)}s).`,
+          5500
+        );
+      }
       void refreshLibrary();
       void refreshLogs();
     } catch (err) {
       const msg = String(err);
       if (!msg.toLowerCase().includes("cancelled")) {
+        setClipSelectionError(msg);
         pushToast("AI Relook Failed", "error", msg, 5500);
       } else {
         pushToast("AI Relook Stopped", "info", "Cancelled before completion.");
@@ -1791,6 +1845,8 @@ export function App() {
     setFindingMoreClips(true);
     setRelookProgress(0);
     setRelookStatus("Scanning transcript for additional distinct clips...");
+    setClipSelectionError(null);
+    setClipSelectionNote(null);
     try {
       const res = await invoke<FindMoreClipsResponse>("find_more_clips", {
         language: selectedLanguage,
@@ -1798,6 +1854,8 @@ export function App() {
       });
       setClips(res.all_clips);
       if (res.added_clips.length > 0) {
+        setClipSelectionError(null);
+        setClipSelectionNote(null);
         setNewlyAddedClipIds((prev) => {
           const next = new Set(prev);
           for (const c of res.added_clips) {
@@ -1813,18 +1871,30 @@ export function App() {
         );
       } else {
         setClipsExhausted(true);
-        pushToast(
-          "No More Distinct Clips Found",
-          "info",
-          "The LLM reviewed the full transcript and found no additional clips worth sharing."
-        );
+        if (res.all_clips.length === 0) {
+          setClipSelectionNote(
+            "The LLM reviewed the full transcript and found 0 qualifying clips that passed review."
+          );
+          pushToast(
+            "No Clips Passed Review",
+            "info",
+            "The LLM reviewed the full transcript and found no qualifying clips worth sharing."
+          );
+        } else {
+          pushToast(
+            "No More Distinct Clips Found",
+            "info",
+            "The LLM reviewed the full transcript and found no additional clips worth sharing."
+          );
+        }
       }
       void refreshLibrary();
       void refreshLogs();
     } catch (err) {
       const msg = String(err);
       if (!msg.toLowerCase().includes("cancelled")) {
-        pushToast("Clip Discovery Failed", "error", msg);
+        setClipSelectionError(msg);
+        pushToast("Clip Discovery Failed", "error", msg, 5500);
       } else {
         pushToast("Find More Clips Stopped", "info", "Cancelled before completion.");
       }
@@ -2052,8 +2122,11 @@ export function App() {
           }
           setTranscriptLanguage(loaded.meta.selected_language ?? loaded.detected_language);
           setSegments(loaded.segments);
+          setFilteredSegments(null);
           setPeaks(loaded.peaks);
           setClips(loaded.clips);
+          setClipSelectionError(null);
+          setClipSelectionNote(null);
           hydrateCustomClipsFromSession(loaded.custom_clips);
           setAudioStreamUrl(loaded.stream_url);
           setActiveSourceUrl(loaded.meta.source_url);
@@ -2077,8 +2150,11 @@ export function App() {
           setAudioStreamUrl(res.stream_url);
           setActiveSourceUrl(res.source_url);
           setSegments([]);
+          setFilteredSegments(null);
           setPeaks([]);
           setClips([]);
+          setClipSelectionError(null);
+          setClipSelectionNote(null);
           hydrateCustomClipsFromSession([]);
           setDetectedLanguage(null);
           setTranscriptLanguage(null);
@@ -2133,9 +2209,12 @@ export function App() {
       setTranscriptLanguage(null);
       setTotalAudioSec(0);
       setSegments([]);
+      setFilteredSegments(null);
       setPeaks([]);
       setClips([]);
       setClipsExhausted(false);
+      setClipSelectionError(null);
+      setClipSelectionNote(null);
       setFindingMoreClips(false);
       setReviewedClipIds(new Set());
       setNewlyAddedClipIds(new Set());
@@ -2181,9 +2260,12 @@ export function App() {
           setTranscriptLanguage(null);
           setTotalAudioSec(0);
           setSegments([]);
+          setFilteredSegments(null);
           setPeaks([]);
           setClips([]);
           setClipsExhausted(false);
+          setClipSelectionError(null);
+          setClipSelectionNote(null);
           setReviewedClipIds(new Set());
           setNewlyAddedClipIds(new Set());
           setClipEdits({});
@@ -2778,7 +2860,7 @@ export function App() {
                             <span className="rounded-full border border-white/[0.1] bg-white/[0.05] px-2.5 py-0.5 font-mono text-[10px] font-medium text-zinc-200">
                               {phaseLabel}
                             </span>
-                            {processingSpeed && processingSpeed > 0.1 && (
+                            {phaseLabel === "Transcribing" && processingSpeed && processingSpeed > 0.1 && (
                               <span className="rounded-full border border-cyan-400/25 bg-cyan-400/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
                                 {processingSpeed.toFixed(1)}x
                               </span>
@@ -2971,6 +3053,9 @@ export function App() {
               onStopProcessing={() => void handleStopTranscription()}
               onDeleteClips={(ids) => void handleDeleteAutoClips(ids)}
               onGoToCustomClips={() => setActiveView("custom")}
+              clipSelectionError={clipSelectionError}
+              clipSelectionNote={clipSelectionNote}
+              onInspectLogs={() => setActiveView("logs")}
               onPlayClip={handlePlayClip}
               onPauseAudio={safePauseAudio}
               onScrubAudio={handleScrubAudio}

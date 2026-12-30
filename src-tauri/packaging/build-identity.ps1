@@ -1,13 +1,13 @@
 param(
     [string]$Thumbprint,
+    [switch]$LocalSetup,
     [switch]$Preview
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $Preview -and -not $Thumbprint) {
-    throw 'Supply a trusted code-signing certificate thumbprint, or use -Preview for a local build.'
+if (([int]$Preview.IsPresent + [int]$LocalSetup.IsPresent + [int][bool]$Thumbprint) -ne 1) {
+    throw 'Choose -LocalSetup (Developer Mode), -Preview, or -Thumbprint for a signed installer.'
 }
-if ($Preview -and $Thumbprint) { throw 'Choose either -Preview or -Thumbprint.' }
 
 $tauri = Split-Path $PSScriptRoot
 $config = Get-Content (Join-Path $tauri 'tauri.conf.json') -Raw | ConvertFrom-Json
@@ -70,7 +70,13 @@ try {
 $priConfig = Join-Path $output 'priconfig.xml'
 $priOut = Join-Path $payloadDir 'resources.pri'
 if (Test-Path $priConfig) { Remove-Item -Force $priConfig }
-if (Test-Path $priOut) { Remove-Item -Force $priOut }
+if (Test-Path $priOut) { Remove-Item -LiteralPath $priOut -Force }
+# Older builds left separate scale indexes which conflict with the single PRI.
+foreach ($folder in @($payloadDir, (Join-Path $output 'local'))) {
+    if (Test-Path -LiteralPath $folder) {
+        Get-ChildItem -LiteralPath $folder -Filter 'resources.scale-*.pri' -File | Remove-Item -Force
+    }
+}
 $makepri = Join-Path $tools 'makepri.exe'
 if (-not (Test-Path $makepri)) { throw 'Install the Windows SDK MakePri tool to index the package icons.' }
 & $makepri createconfig /cf $priConfig /dq en-US /o
@@ -87,20 +93,34 @@ $package = Join-Path $output 'identity.msix'
 if ($LASTEXITCODE) { throw 'MakeAppx failed.' }
 
 $options = @('--', '--offline')
+if ($LocalSetup) { $options = @('--target','x86_64-pc-windows-msvc', '--', '--offline') }
 $override = @{ bundle = @{ windows = @{ nsis = @{ installerHooks = 'packaging/identity.nsh' } } } }
-if ($Thumbprint) {
+if (-not $Preview) {
     # Tauri tracks the files in this map for both installation and removal.
     # Preserve the existing relative paths for workers, fonts and notices.
     $resources = @{}
     foreach ($pattern in $config.bundle.resources) {
         foreach ($file in Get-ChildItem -Path (Join-Path $tauri $pattern) -File) {
-            $relative = [IO.Path]::GetRelativePath($tauri, $file.FullName).Replace('\', '/')
+            $relative = $file.Name
+            if ($pattern.Contains('/')) { $relative = $pattern.Substring(0, $pattern.LastIndexOf('/') + 1) + $file.Name }
             $resources[$relative] = $relative.Replace('../', '_up_/')
         }
     }
     $resources['target/identity/payload/Assets'] = 'Assets'
     $resources['target/identity/payload/resources.pri'] = 'resources.pri'
+    if ($LocalSetup) {
+        # Windows resolves the icon resources from the external location. Keep
+        # a second copy in the loose identity directory for deployment itself.
+        $local = Join-Path $output 'local'
+        New-Item -ItemType Directory -Path $local -Force | Out-Null
+        Copy-Item -Path (Join-Path $payloadDir '*') -Destination $local -Recurse -Force
+        $resources['target/identity/local'] = 'ClipDiveIdentity'
+    } else {
+        $resources['target/identity/identity.msix'] = 'identity.msix'
+    }
     $override.bundle.resources = $resources
+}
+if ($Thumbprint) {
     $sign = Join-Path $tools 'signtool.exe'
     & $sign sign /sha1 $Thumbprint /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $package
     if ($LASTEXITCODE) { throw 'Package signing failed.' }
@@ -110,17 +130,36 @@ if ($Thumbprint) {
     $override.bundle.windows.digestAlgorithm = 'sha256'
     $override.bundle.windows.timestampUrl = 'http://timestamp.digicert.com'
     $override.bundle.windows.tsp = $true
-} else {
+} elseif ($Preview) {
     $options = @('--no-bundle', '--', '--offline')
 }
 $settings = Join-Path $output 'build.json'
-$override | ConvertTo-Json -Depth 8 | Set-Content $settings -Encoding utf8
+[IO.File]::WriteAllText($settings, ($override | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
 $previous = $env:CLIPPER_MSIX_PUBLISHER
+$previousMode = $env:CLIPDIVE_BUILD_MODE
+$previousName = $env:CLIPDIVE_PACKAGE_NAME
+$previousCompany = $env:CLIPDIVE_PUBLISHER
+$previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location (Split-Path $tauri)
 try {
     $env:CLIPPER_MSIX_PUBLISHER = $manifest.Package.Identity.Publisher
+    $env:CLIPDIVE_PACKAGE_NAME = $manifest.Package.Identity.Name
+    $env:CLIPDIVE_PUBLISHER = $config.bundle.publisher
+    # Hide absolute profile and checkout paths in Rust source locations.
+    $extra = @("--remap-path-prefix=$env:USERPROFILE=build-user", "--remap-path-prefix=$(Split-Path $tauri)=clipdive")
+    $flags = @()
+    if ($previousFlags) { $flags += $previousFlags.Split([char]31) }
+    elseif ($env:RUSTFLAGS) { $flags += $env:RUSTFLAGS -split '\s+' }
+    foreach ($flag in $extra) { if ($flags -notcontains $flag) { $flags += $flag } }
+    $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
+    $env:CLIPDIVE_BUILD_MODE = if ($LocalSetup) { "local" } else { "signed" }
     & npm.cmd run tauri -- build --config $settings @options
     if ($LASTEXITCODE) { throw 'Tauri build failed.' }
+    if ($LocalSetup) {
+        $nsis = Join-Path $tauri 'target\x86_64-pc-windows-msvc\release\bundle\nsis'
+        $base = "$($config.productName)_$($config.version)_x64"
+        Move-Item -LiteralPath (Join-Path $nsis "$base-setup.exe") -Destination (Join-Path $nsis "$base-local-setup.exe") -Force
+    }
     if ($Preview) {
         # Windows resolves sparse-package icons relative to the executable.
         $release = Join-Path $tauri 'target\release'
@@ -131,5 +170,9 @@ try {
     }
 } finally {
     $env:CLIPPER_MSIX_PUBLISHER = $previous
+    $env:CLIPDIVE_BUILD_MODE = $previousMode
+    $env:CLIPDIVE_PACKAGE_NAME = $previousName
+    $env:CLIPDIVE_PUBLISHER = $previousCompany
+    $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags
     Pop-Location
 }

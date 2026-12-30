@@ -1,6 +1,6 @@
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use serde::{Deserialize, Serialize};
 
 /// Applies CREATE_NO_WINDOW (0x08000000) + BELOW_NORMAL_PRIORITY_CLASS (0x00004000)
@@ -235,6 +235,8 @@ pub struct CancellationToken {
     cancelled: AtomicBool,
     cancel_emitted: AtomicBool,
     active_child_pid: Mutex<Option<u32>>,
+    // The concurrent audio scan owns its own FFmpeg PID, separate from Whisper.
+    peak_scan: Mutex<Weak<CancellationToken>>,
 }
 
 impl CancellationToken {
@@ -261,8 +263,22 @@ impl CancellationToken {
         }
     }
 
+    pub fn peak_scan_token(&self) -> Arc<Self> {
+        let scan = Arc::new(Self::new());
+        if let Ok(mut slot) = self.peak_scan.lock() {
+            *slot = Arc::downgrade(&scan);
+        }
+        if self.is_cancelled() {
+            scan.cancel();
+        }
+        scan
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(scan) = self.peak_scan.lock().ok().and_then(|slot| slot.upgrade()) {
+            scan.cancel();
+        }
         self.kill_active_child();
     }
 

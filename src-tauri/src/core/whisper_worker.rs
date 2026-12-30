@@ -134,11 +134,19 @@ fn dir_is_writable(dir: &Path) -> bool {
     }
 }
 
+// Resolve development paths at runtime so a distributed executable never
+// contains the builder's project directory as a fallback resource path.
+fn development_manifest_dir() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("src-tauri"))
+}
+
 pub fn resolve_project_root() -> PathBuf {
     let candidates = [
         PathBuf::from("."),
         PathBuf::from(".."),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."),
+        development_manifest_dir().join(".."),
     ];
     for candidate in &candidates {
         if candidate.join("workers").join("transcribe_worker.py").exists() {
@@ -173,7 +181,7 @@ pub fn resolve_resource_file_with(
     }
     candidates.push(PathBuf::from(".").join(&rel));
     candidates.push(PathBuf::from("..").join(&rel));
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(&rel));
+    candidates.push(development_manifest_dir().join("..").join(&rel));
 
     for candidate in &candidates {
         if candidate.exists() {
@@ -227,7 +235,7 @@ pub fn resolve_fonts_dir_with(
         candidates.push(exe.join("_up_").join("fonts"));
         candidates.push(exe.join("resources").join("_up_").join("fonts"));
     }
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fonts"));
+    candidates.push(development_manifest_dir().join("fonts"));
     candidates.push(PathBuf::from("src-tauri").join("fonts"));
     candidates.push(PathBuf::from("fonts"));
     candidates.push(PathBuf::from("..").join("src-tauri").join("fonts"));
@@ -476,22 +484,25 @@ pub fn probe_whisper_status() -> WhisperProbeResult {
         .unwrap_or(false);
 
     let probe_py = r#"
-import importlib.util, json
+import importlib.util, json, sys
 res = {"ready": False, "cuda": False, "amd": False}
 has_fw = importlib.util.find_spec("faster_whisper") is not None
 has_ow = importlib.util.find_spec("whisper") is not None
 has_ort = importlib.util.find_spec("onnxruntime") is not None
 res["ready"] = has_fw or has_ow or has_ort
 if has_fw:
+    sys.modules["torch"] = None
     try:
         import ctranslate2
         res["cuda"] = ctranslate2.get_cuda_device_count() > 0
     except Exception:
         pass
 try:
-    import torch
-    if getattr(torch.version, "hip", None) is not None and torch.cuda.is_available():
-        res["amd"] = True
+    if not res["cuda"]:
+        sys.modules.pop("torch", None)
+        import torch
+        if getattr(torch.version, "hip", None) is not None and torch.cuda.is_available():
+            res["amd"] = True
 except Exception:
     pass
 if has_ort and not res["amd"]:
@@ -542,7 +553,7 @@ print(json.dumps(res))
     } else if gpu.vendor == GpuVendor::Nvidia {
         "NVIDIA GPU detected, CUDA speech setup required".to_string()
     } else {
-        "CPU Mode Ready".to_string()
+        "GPU transcription unavailable".to_string()
     };
 
     WhisperProbeResult {
@@ -591,12 +602,12 @@ impl WhisperWorkerRunner {
         let device_arg = match gpu.vendor {
             GpuVendor::Nvidia => "cuda",
             GpuVendor::Amd => "amd",
-            GpuVendor::Cpu => "cpu",
+            GpuVendor::Cpu => return Err("GPU transcription requires a supported NVIDIA or AMD GPU. Check your drivers.".into()),
         };
 
         on_event(WorkerStreamEvent::Status {
             progress: 0.0,
-            message: format!("Loading Whisper {} (<=7GB VRAM)...", model_choice.model_name()),
+            message: format!("Loading Whisper {} on GPU...", model_choice.model_name()),
         });
 
         let lang_arg = match language.trim().to_ascii_lowercase().as_str() {
@@ -605,18 +616,52 @@ impl WhisperWorkerRunner {
             _ => "en",
         };
 
+        let gpu_mem = if device_arg == "cuda" {
+            crate::core::gpu_budget::memory()
+        } else {
+            None
+        };
+        let avail_vram_bytes = gpu_mem.map_or(0, |m| m.available());
+        let hw = crate::core::hw_profile::detect(avail_vram_bytes);
+        let available_mib = avail_vram_bytes / (1024 * 1024);
         let batch_size = if device_arg == "cuda" {
-            match crate::core::clip_evaluator::get_free_vram_bytes() / (1024 * 1024) {
-                6144.. => "8",
-                4096.. => "4",
-                3072.. => "2",
-                _ => "1",
+            match available_mib {
+                // Cap batch_size at 8 to avoid 80+ concurrent beams and lockstep tail waits.
+                4600.. => "8",
+                3400.. => "4",
+                2600.. => "2",
+                1900.. => "1",
+                _ => return Err("Free some GPU memory before transcribing.".into()),
             }
         } else {
             "1"
         };
+        if let Some(mem) = gpu_mem {
+            AppLogger::info(format!(
+                "Whisper start: model={}, batch_size={}, cpu_threads={}, available_gpu_budget={} MiB, used={} MiB, free={} MiB ({})",
+                model_choice.model_name(),
+                batch_size,
+                hw.whisper_cpu_threads,
+                available_mib,
+                mem.used / (1024 * 1024),
+                mem.free / (1024 * 1024),
+                hw.tier.as_str(),
+            ));
+        } else {
+            AppLogger::info(format!(
+                "Whisper start: model={}, device={}, batch_size={}, cpu_threads={}",
+                model_choice.model_name(),
+                device_arg,
+                batch_size,
+                hw.whisper_cpu_threads,
+            ));
+        }
         let mut cmd = python_command();
         cmd.env("CLIPDIVE_FILTER_LANGUAGE", if filter_language { "1" } else { "0" });
+        cmd.env(
+            "CLIPDIVE_WHISPER_CPU_THREADS",
+            hw.whisper_cpu_threads.to_string(),
+        );
         cmd.arg("-u")
             .arg(&worker_script)
             .arg("--audio")
@@ -659,6 +704,7 @@ impl WhisperWorkerRunner {
         let _ = crate::core::job_object::assign_child_to_app_job(&child);
 
         cancel_token.set_child_pid(Some(child.id()));
+        let watch = if device_arg == "cuda" { super::gpu_budget::Watch::start(&child, "Whisper") } else { None };
 
         let stdout = child.stdout.take().ok_or_else(|| "Failed to capture worker stdout".to_string())?;
         let stderr_pipe = child.stderr.take();
@@ -704,7 +750,7 @@ impl WhisperWorkerRunner {
                     continue;
                 }
 
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                if let Ok(mut val) = serde_json::from_str::<Value>(trimmed) {
                     let msg_type = val["type"].as_str().unwrap_or("");
                     match msg_type {
                         "status" => {
@@ -737,7 +783,7 @@ impl WhisperWorkerRunner {
                             });
                         }
                         "segment" => {
-                            let words: Vec<Word> = serde_json::from_value(val["words"].clone()).unwrap_or_default();
+                            let words: Vec<Word> = serde_json::from_value(val["words"].take()).unwrap_or_default();
                             let seg = Segment {
                                 id: val["id"].as_u64().unwrap_or((streamed_segments.len() + 1) as u64) as usize,
                                 start: val["start"].as_f64().unwrap_or(0.0),
@@ -844,6 +890,9 @@ impl WhisperWorkerRunner {
             return Err("Cancelled by user".to_string());
         }
 
+        if watch.as_ref().is_some_and(|guard| guard.exceeded()) {
+            return Err("Whisper reached the GPU memory budget. Free some GPU memory or choose a smaller model.".into());
+        }
         if !status.success() {
             let details = stderr_text.trim();
             if details.is_empty() {
@@ -860,7 +909,7 @@ impl WhisperWorkerRunner {
         let file_content = std::fs::read_to_string(&json_output_path)
             .map_err(|e| format!("Failed to read transcript JSON: {}", e))?;
 
-        let result: Value = serde_json::from_str(&file_content)
+        let mut result: Value = serde_json::from_str(&file_content)
             .map_err(|e| format!("Failed to deserialize transcript JSON: {}", e))?;
 
         let final_total_duration = result["total_duration"].as_f64().unwrap_or(total_duration);
@@ -871,9 +920,10 @@ impl WhisperWorkerRunner {
             .or(detected_language);
 
         let mut segments: Vec<Segment> = Vec::new();
-        if let Some(arr) = result["segments"].as_array() {
+        if let Value::Array(arr) = result["segments"].take() {
+            segments.reserve(arr.len());
             for item in arr {
-                if let Ok(seg) = serde_json::from_value::<Segment>(item.clone()) {
+                if let Ok(seg) = serde_json::from_value::<Segment>(item) {
                     segments.push(seg);
                 }
             }
@@ -933,6 +983,10 @@ impl SpeakerDiarizerRunner {
             return Err("Cancelled by user".to_string());
         }
 
+        let monitor_gpu = probe_gpu_status().vendor == GpuVendor::Nvidia;
+        if monitor_gpu && crate::core::clip_evaluator::available_gpu_budget() < 1_000_000_000 {
+            return Err("Insufficient GPU headroom for speaker identification.".into());
+        }
         let script = resolve_speaker_diarizer_script();
         if !script.exists() {
             return Err(format!("Speaker diarizer script not found at: {}", script.display()));
@@ -984,6 +1038,9 @@ impl SpeakerDiarizerRunner {
             tok.set_child_pid(Some(child.id()));
         }
 
+        let _watch = if monitor_gpu {
+            super::gpu_budget::Watch::start(&child, "Speaker identification")
+        } else { None };
         let stdout = child.stdout.take().ok_or_else(|| "Failed to capture speaker diarizer stdout".to_string())?;
         let stderr_pipe = child.stderr.take();
         let stderr_handle = thread::spawn(move || {
@@ -1068,13 +1125,14 @@ impl SpeakerDiarizerRunner {
 
         let file_content = std::fs::read_to_string(transcript_json_path)
             .map_err(|e| format!("Failed to read updated transcript JSON: {}", e))?;
-        let parsed: Value = serde_json::from_str(&file_content)
+        let mut parsed: Value = serde_json::from_str(&file_content)
             .map_err(|e| format!("Failed to parse updated transcript JSON: {}", e))?;
 
         let mut segments = Vec::new();
-        if let Some(arr) = parsed["segments"].as_array() {
+        if let Value::Array(arr) = parsed["segments"].take() {
+            segments.reserve(arr.len());
             for item in arr {
-                if let Ok(seg) = serde_json::from_value::<Segment>(item.clone()) {
+                if let Ok(seg) = serde_json::from_value::<Segment>(item) {
                     segments.push(seg);
                 }
             }

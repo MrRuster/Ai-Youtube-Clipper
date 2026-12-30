@@ -77,14 +77,6 @@ Do **not** mistake these for highlights:
 
 - **Decode phonetic speech-to-text naturally:** Regional and code-mixed transcripts (such as Romanized Hindi/English) often spell English technical terms, brand names, or gaming words phonetically. Interpret words by **what the speaker actually meant**, and still apply every ignore rule above even when a term is misspelled.
 - **Sentence completeness over length:** A crisp short punchline **is** valid when it makes complete sense on its own and genuinely delivers a laugh or shock. Never pad weak lines with unrelated silence, and never split a single continuing joke, reaction, or incident into two separate clips — merge consecutive lines belonging to the same moment using the first line's `start_sec` and the last line's `end_sec`.
-- **Exact timestamps only:** Use timestamps strictly from the transcript lines provided. Never invent or guess timestamps.
+- **Exact line numbers only:** Return `start_line` and `end_line` strictly using the `[N]` line numbers shown in the transcript. Never invent or guess numbers outside the window.
 - **Honest titles (max 7 words):** Summarize **only** what actually happens in the selected transcript lines. Never fabricate dramatic words (like fake clutch/kill claims) that are absent from the text.
-
----
-
-## Scoring Calibration (`1–10`)
-
-- **1–4:** Filler, settings, housekeeping, garbled text, or missing context. Always reject.
-- **5–6:** Ordinary or mildly pleasant moment. Fine live, but viewers scroll past it on Shorts/Reels. Always reject.
-- **7–8:** Strong, complete, genuinely funny or surprising clip worth posting. Keep.
-- **9–10:** Rare standout highlight — instant laugh, jaw-drop shock, or highly shareable moment with strong comment/repost potential. Keep.
+- **Be strictly selective:** If a moment is only mildly amusing or requires effort to appreciate, reject it. Most 30–60 minute spans only contain 0–2 truly shareable clips.

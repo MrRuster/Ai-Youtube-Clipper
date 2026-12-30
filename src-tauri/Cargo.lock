@@ -517,6 +517,7 @@ version = "0.7.0"
 dependencies = [
  "arboard",
  "chrono",
+ "libloading 0.8.9",
  "rfd",
  "serde",
  "serde_json",
@@ -525,6 +526,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-opener",
  "ureq",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

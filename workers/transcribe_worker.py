@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Cross-Vendor Whisper Transcribe Worker (NVIDIA CUDA, AMD ROCm / DirectML / Vulkan, CPU fallback).
-Enforces <= 7 GB VRAM on GPU, streams segments with word-level timestamps,
+Cross-Vendor Whisper Transcribe Worker (NVIDIA CUDA, AMD ROCm / DirectML / Vulkan, explicit CPU mode).
+Streams segments with word-level timestamps,
 then immediately unloads the model and flushes GPU memory.
 """
 
@@ -171,7 +171,7 @@ def _load_whisper_offline_first(WhisperModel, model_name: str, device: str, comp
 
 
 def load_faster_whisper_model(WhisperModel, model_name: str, device: str, compute_type: str):
-    """Load WhisperModel offline-first with strict <= 7 GB VRAM and explicit CUDA error reporting."""
+    """Load WhisperModel offline-first with strict <= 7,500 MB VRAM and explicit CUDA error reporting."""
     emit({"type": "status", "message": f"Loading cached model ({model_name})..."})
     if device == "cpu":
         cpu_threads = max(2, min(8, os.cpu_count() or 4))
@@ -189,10 +189,17 @@ def load_faster_whisper_model(WhisperModel, model_name: str, device: str, comput
         if candidate not in cuda_ladder:
             cuda_ladder.append(candidate)
 
+    try:
+        cuda_cpu_threads = max(1, min(4, int(os.environ.get("CLIPDIVE_WHISPER_CPU_THREADS", "2"))))
+    except ValueError:
+        cuda_cpu_threads = 2
+
     last_err = None
     for idx, ct in enumerate(cuda_ladder):
         try:
-            model = _load_whisper_offline_first(WhisperModel, model_name, device, ct)
+            model = _load_whisper_offline_first(
+                WhisperModel, model_name, device, ct, cpu_threads=cuda_cpu_threads
+            )
             if idx > 0:
                 emit({
                     "type": "warning",
@@ -465,6 +472,154 @@ def devanagari_to_hinglish(text: str) -> str:
     return result
 
 
+def _is_non_latin_alpha(ch: str) -> bool:
+    return ch.isalpha() and ord(ch) > 0x024F
+
+
+def _token_allowed_for_language(raw_token: str, language_mode: str, filter_lang: bool) -> bool:
+    if not filter_lang:
+        return True
+    tok = (raw_token or "").strip()
+    if not tok:
+        return False
+    mode = (language_mode or "en").strip().lower()
+    if mode in ("hi", "hindi", "hinglish"):
+        # Before Devanagari->Hinglish conversion, Devanagari marks Hindi words with near-exact
+        # precision while ASCII/Latin letters mark English words to eliminate.
+        if _DEVANAGARI_RE.search(tok):
+            return True
+        # Drop any Latin/English word or other non-Devanagari script token.
+        if any(c.isalpha() for c in tok):
+            return False
+        # Pure digits/punctuation: caller decides based on adjacent kept Hindi tokens.
+        return True
+    # English mode: reject Devanagari and any other non-Latin script characters.
+    if _DEVANAGARI_RE.search(tok) or any(_is_non_latin_alpha(c) for c in tok):
+        return False
+    return True
+
+
+def _split_and_filter_segment_words(
+    segment, chunk_offset_sec: float, language_mode: str, filter_lang: bool
+) -> list[tuple[float, float, str, list[dict]]]:
+    """Filters words strictly by raw Unicode script BEFORE Devanagari->Hinglish conversion.
+
+    Splits around dropped foreign-language gaps so timestamps remain exact.
+    """
+    words = getattr(segment, "words", None)
+    seg_start = float(getattr(segment, "start", None) or 0.0) + chunk_offset_sec
+    seg_end = float(getattr(segment, "end", None) or 0.0) + chunk_offset_sec
+    if seg_end < seg_start:
+        seg_end = seg_start
+
+    if not filter_lang:
+        text_clean = normalize_transcript_for_language(segment.text.strip(), language_mode)
+        if not text_clean:
+            return []
+        words_payload = []
+        if words:
+            for w in words:
+                w_text = normalize_transcript_for_language(getattr(w, "word", ""), language_mode)
+                if not w_text:
+                    continue
+                ws_raw = getattr(w, "start", None)
+                we_raw = getattr(w, "end", None)
+                wp_raw = getattr(w, "probability", None)
+                ws = float(ws_raw if ws_raw is not None else getattr(segment, "start", 0.0) or 0.0) + chunk_offset_sec
+                we = float(we_raw) + chunk_offset_sec if we_raw is not None else ws
+                wp = float(wp_raw if wp_raw is not None else 1.0)
+                words_payload.append({
+                    "word": w_text,
+                    "start": round(ws, 3),
+                    "end": round(we, 3),
+                    "start_formatted": format_timestamp(ws),
+                    "end_formatted": format_timestamp(we),
+                    "probability": round(wp, 3),
+                })
+        return [(seg_start, seg_end, text_clean, words_payload)]
+
+    mode = (language_mode or "en").strip().lower()
+    hindi_mode = mode in ("hi", "hindi", "hinglish")
+
+    def _keep_span(span_items: list[tuple[str, float, float, float]]) -> bool:
+        if hindi_mode:
+            return any(_DEVANAGARI_RE.search(t) for t, _, _, _ in span_items)
+        return any(any(c.isalnum() for c in t) for t, _, _, _ in span_items)
+
+    def _flush(span_items: list[tuple[str, float, float, float]]):
+        if not span_items or not _keep_span(span_items):
+            return None
+        words_payload = []
+        text_parts = []
+        for raw_w, ws, we, wp in span_items:
+            norm = normalize_transcript_for_language(raw_w, language_mode).strip()
+            if not norm:
+                continue
+            text_parts.append(norm)
+            words_payload.append({
+                "word": " " + norm,
+                "start": round(ws, 3),
+                "end": round(we, 3),
+                "start_formatted": format_timestamp(ws),
+                "end_formatted": format_timestamp(we),
+                "probability": round(wp, 3),
+            })
+        if not text_parts:
+            return None
+        return (words_payload[0]["start"], max(words_payload[-1]["end"], words_payload[0]["start"]), " ".join(text_parts), words_payload)
+
+    if words:
+        spans = []
+        current = []
+        for w in words:
+            raw_w = getattr(w, "word", "")
+            tok = raw_w.strip()
+            if not tok:
+                continue
+            if _token_allowed_for_language(tok, language_mode, True):
+                ws_raw = getattr(w, "start", None)
+                we_raw = getattr(w, "end", None)
+                wp_raw = getattr(w, "probability", None)
+                ws = float(ws_raw if ws_raw is not None else getattr(segment, "start", 0.0) or 0.0) + chunk_offset_sec
+                we = float(we_raw) + chunk_offset_sec if we_raw is not None else ws
+                wp = float(wp_raw if wp_raw is not None else 1.0)
+                current.append((raw_w, ws, we, wp))
+            elif current:
+                flushed = _flush(current)
+                if flushed is not None:
+                    spans.append(flushed)
+                current = []
+        if current:
+            flushed = _flush(current)
+            if flushed is not None:
+                spans.append(flushed)
+        return spans
+
+    # Fallback when word timestamps are absent
+    raw_tokens = segment.text.strip().split()
+    if not raw_tokens:
+        return []
+    dur = max(0.1, seg_end - seg_start)
+    count = max(1, len(raw_tokens))
+    spans = []
+    current = []
+    for idx, tok in enumerate(raw_tokens):
+        if _token_allowed_for_language(tok, language_mode, True):
+            ws = seg_start + (idx / count) * dur
+            we = seg_start + ((idx + 1) / count) * dur
+            current.append((tok, ws, we, 1.0))
+        elif current:
+            flushed = _flush(current)
+            if flushed is not None:
+                spans.append(flushed)
+            current = []
+    if current:
+        flushed = _flush(current)
+        if flushed is not None:
+            spans.append(flushed)
+    return spans
+
+
 def normalize_transcript_for_language(text: str, language_mode: str) -> str:
     mode = (language_mode or "en").strip().lower()
     if mode == "hinglish":
@@ -587,7 +742,7 @@ def decode_audio_chunk_f32(audio_path: str, offset_sec: float, duration_sec: flo
     if proc.returncode != 0 and not proc.stdout:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"FFmpeg chunk decode failed at {offset_sec:.1f}s: {err}")
-    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+    return np.frombuffer(proc.stdout, dtype=np.float32)
 
 
 def run_faster_whisper(
@@ -601,6 +756,8 @@ def run_faster_whisper(
     language_mode: str = "hi",
 ):
     from faster_whisper import BatchedInferencePipeline, WhisperModel
+    import faster_whisper.transcribe as fw_transcribe
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
 
     load_t0 = time.time()
     model, active_device, active_compute = load_faster_whisper_model(
@@ -636,10 +793,14 @@ def run_faster_whisper(
     batched_pipeline = None
 
     try:
+        # English on large-v3-turbo uses greedy decoding (beam=1, matching OpenAI's default)
+        # for ~15-30% faster transcription with lower GPU/CPU load; keep beam=3 for Hindi/Hinglish.
+        lang_key = (language_mode or "en").strip().lower()
+        beam_size = 1 if lang_key == "en" else 3
         transcribe_kwargs = dict(
             language=lang_code,
             task=task_mode,
-            beam_size=5,
+            beam_size=beam_size,
             word_timestamps=True,
             multilingual=use_multilingual,
             initial_prompt=initial_prompt,
@@ -657,101 +818,105 @@ def run_faster_whisper(
         def emit_transcribed_segments(seg_iter, chunk_offset_sec: float, total_dur: float) -> None:
             nonlocal max_progress_pct
             for segment in seg_iter:
-                text_clean = normalize_transcript_for_language(
-                    segment.text.strip(), language_mode
+                filtered_spans = _split_and_filter_segment_words(
+                    segment, chunk_offset_sec, language_mode, use_multilingual
                 )
-                if not text_clean:
-                    continue
-
-                seg_start = float(getattr(segment, "start", None) or 0.0) + chunk_offset_sec
-                seg_end = float(getattr(segment, "end", None) or 0.0) + chunk_offset_sec
-                if seg_end < seg_start:
-                    seg_end = seg_start
-
-                dedupe_key = (round(seg_start, 2), round(seg_end, 2), text_clean)
-                if dedupe_key in seen_segment_keys:
-                    continue
-                if segments_list:
-                    prev = segments_list[-1]
-                    if prev["text"] == text_clean and abs(prev["start"] - round(seg_start, 2)) < 0.25:
+                for seg_start, seg_end, text_clean, words_payload in filtered_spans:
+                    dedupe_key = (round(seg_start, 2), round(seg_end, 2), text_clean)
+                    if dedupe_key in seen_segment_keys:
                         continue
-                seen_segment_keys.add(dedupe_key)
-
-                seg_id = len(segments_list) + 1
-                words_payload = []
-                if getattr(segment, "words", None):
-                    for w in segment.words:
-                        w_raw = getattr(w, "word", "")
-                        w_text = normalize_transcript_for_language(w_raw, language_mode)
-                        if not w_text:
+                    if segments_list:
+                        prev = segments_list[-1]
+                        if prev["text"] == text_clean and abs(prev["start"] - round(seg_start, 2)) < 0.25:
                             continue
-                        w_start_raw = getattr(w, "start", None)
-                        w_end_raw = getattr(w, "end", None)
-                        w_prob_raw = getattr(w, "probability", None)
-                        w_start = float(
-                            w_start_raw if w_start_raw is not None else getattr(segment, "start", 0.0) or 0.0
-                        ) + chunk_offset_sec
-                        w_end = (
-                            float(w_end_raw) + chunk_offset_sec
-                            if w_end_raw is not None
-                            else w_start
-                        )
-                        w_prob = float(w_prob_raw if w_prob_raw is not None else 1.0)
-                        words_payload.append({
-                            "word": w_text,
-                            "start": round(w_start, 3),
-                            "end": round(w_end, 3),
-                            "start_formatted": format_timestamp(w_start),
-                            "end_formatted": format_timestamp(w_end),
-                            "probability": round(w_prob, 3),
-                        })
+                    seen_segment_keys.add(dedupe_key)
 
-                seg_data = build_segment_payload(seg_id, seg_start, seg_end, text_clean, words_payload)
-                segments_list.append(seg_data)
-                max_progress_pct = emit_segment_progress(
-                    seg_data, total_dur, start_time, max_progress_pct
-                )
+                    seg_id = len(segments_list) + 1
+                    seg_data = build_segment_payload(seg_id, seg_start, seg_end, text_clean, words_payload)
+                    segments_list.append(seg_data)
+                    max_progress_pct = emit_segment_progress(
+                        seg_data, total_dur, start_time, max_progress_pct
+                    )
 
         if probed_duration > CHUNK_THRESHOLD_SEC:
             num_chunks = max(1, math.ceil(probed_duration / CHUNK_DURATION_SEC))
             total_duration = probed_duration
             info_emitted = False
+            vad_chunk_length = getattr(model.feature_extractor, "chunk_length", 30) or 30
+
+            def decode_chunk_with_vad(offset_sec: float, duration_sec: float):
+                audio = decode_audio_chunk_f32(audio_path, offset_sec, duration_sec)
+                speech_ts = None
+                if use_batched and audio.size > 0:
+                    try:
+                        # Match BatchedInferencePipeline.transcribe's VadOptions exactly.
+                        vad_opts = VadOptions(
+                            min_silence_duration_ms=500,
+                            max_speech_duration_s=vad_chunk_length,
+                        )
+                        speech_ts = get_speech_timestamps(audio, vad_opts)
+                    except Exception:
+                        speech_ts = None
+                return audio, speech_ts
 
             with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
                 next_future = prefetch_pool.submit(
-                    decode_audio_chunk_f32, audio_path, 0.0, CHUNK_DURATION_SEC
+                    decode_chunk_with_vad, 0.0, CHUNK_DURATION_SEC
                 )
 
                 for chunk_idx in range(num_chunks):
                     chunk_offset = chunk_idx * CHUNK_DURATION_SEC
                     chunk_len = min(CHUNK_DURATION_SEC, max(1.0, total_duration - chunk_offset))
-                    chunk_audio = next_future.result()
+                    chunk_audio, prefetched_vad = next_future.result()
 
                     if chunk_idx + 1 < num_chunks:
                         next_offset = (chunk_idx + 1) * CHUNK_DURATION_SEC
                         next_len = min(CHUNK_DURATION_SEC, max(1.0, total_duration - next_offset))
                         next_future = prefetch_pool.submit(
-                            decode_audio_chunk_f32, audio_path, next_offset, next_len
+                            decode_chunk_with_vad, next_offset, next_len
                         )
 
                     emit({
                         "type": "status",
                         "message": (
                             f"Transcribing chunk {chunk_idx + 1}/{num_chunks} "
-                            f"({format_timestamp(chunk_offset)} -> {format_timestamp(chunk_offset + chunk_len)})..."
+                            f"({format_timestamp(chunk_offset)} -> {format_timestamp(chunk_offset + chunk_len)}"
+                            f"{', vad_prefetched' if prefetched_vad is not None else ''})..."
                         ),
                     })
 
                     if chunk_audio.size == 0:
-                        del chunk_audio
+                        del chunk_audio, prefetched_vad
                         continue
 
                     if use_batched:
-                        segments, info = batched_pipeline.transcribe(
-                            chunk_audio,
-                            batch_size=batch_size,
-                            **transcribe_kwargs,
-                        )
+                        if prefetched_vad is not None:
+                            # Reuse prefetched Silero VAD timestamps so faster-whisper still runs
+                            # collect_chunks and restore_speech_timestamps identically without running VAD twice.
+                            orig_get_speech_ts = fw_transcribe.get_speech_timestamps
+
+                            def _use_prefetched_vad(audio, vad_options=None, sampling_rate=16000, **kw):
+                                if audio is chunk_audio:
+                                    return prefetched_vad
+                                return orig_get_speech_ts(
+                                    audio, vad_options=vad_options, sampling_rate=sampling_rate, **kw
+                                )
+
+                            fw_transcribe.get_speech_timestamps = _use_prefetched_vad
+                            try:
+                                segments, info = batched_pipeline.transcribe(
+                                    chunk_audio,
+                                    batch_size=batch_size,
+                                    **transcribe_kwargs,
+                                )
+                            finally:
+                                fw_transcribe.get_speech_timestamps = orig_get_speech_ts
+                        else:
+                            segments, info = batched_pipeline.transcribe(
+                                chunk_audio,
+                                batch_size=batch_size,
+                                **transcribe_kwargs,
+                            )
                     else:
                         segments, info = model.transcribe(
                             chunk_audio,
@@ -772,7 +937,7 @@ def run_faster_whisper(
                         })
 
                     emit_transcribed_segments(segments, chunk_offset, total_duration)
-                    del chunk_audio
+                    del chunk_audio, prefetched_vad
 
             detected_lang = reported_language_label(language_mode, lang_code)
         else:
@@ -1178,6 +1343,10 @@ def main():
         sys.exit(1)
 
     req_device = (args.device or "cuda").lower()
+    if req_device == "cuda":
+        # CTranslate2 imports optional conversion backends. Whisper inference
+        # only needs its own CUDA engine, so avoid loading a second GPU stack.
+        sys.modules.setdefault("torch", None)
     diag = check_cuda_diagnostics()
     emit({
         "type": "status",
@@ -1206,7 +1375,7 @@ def main():
             if req_device == "cuda":
                 raise RuntimeError("CUDA transcription unavailable. Check the NVIDIA driver and faster-whisper installation.")
 
-        # 2. AMD GPU acceleration (ROCm -> whisper.cpp Vulkan -> DirectML -> CPU fallback)
+        # 2. AMD GPU acceleration (ROCm -> whisper.cpp Vulkan -> DirectML)
         if req_device in ("auto", "amd", "rocm", "directml", "vulkan"):
             if has_rocm() and importlib.util.find_spec("whisper") is not None:
                 try:
@@ -1247,6 +1416,9 @@ def main():
 
         if req_device in ("amd", "directml", "vulkan", "rocm"):
             raise RuntimeError("No supported AMD speech engine available. Check GPU drivers and DirectML.")
+
+        if req_device != "cpu":
+            raise RuntimeError("No GPU speech engine available. Check drivers and run ClipDive setup.")
 
         # CPU transcription is reserved for machines explicitly using CPU mode.
         if importlib.util.find_spec("faster_whisper") is not None:
