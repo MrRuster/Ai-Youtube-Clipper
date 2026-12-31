@@ -22,7 +22,7 @@ const BTBN_FFMPEG_RELEASES_API: &str =
     "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest";
 const YTDLP_DIRECT_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-const SETUP_USER_AGENT: &str = "ClipDive/0.7.0";
+const SETUP_USER_AGENT: &str = "ClipDive/0.8.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ToolsSetupProgressPayload {
@@ -467,15 +467,14 @@ pub fn python_command() -> Command {
     apply_bin_env(&mut cmd);
     cmd.envs([("OMP_NUM_THREADS", "2"), ("OPENBLAS_NUM_THREADS", "1"),
         ("MKL_NUM_THREADS", "2"), ("PYTHONDONTWRITEBYTECODE", "1")]);
-    // Append the private CUDA 12 libraries installed with llama.cpp so clean PCs fall back
-    // without downgrading a newer system CUDA 12.x runtime (e.g. cublas64_12.dll).
-    if let Some(cuda) = super::clip_evaluator::cuda_runtime_dir() {
-        let mut paths: Vec<PathBuf> = std::env::split_paths(&env_path_with_bin_dir()).collect();
-        if !paths.contains(&cuda) {
-            paths.push(cuda);
-        }
-        if let Ok(path) = std::env::join_paths(paths) { cmd.env("PATH", path); }
+    // Keep the speech runtime independent of other local inference tools.
+    let runtime = resolve_data_dir().join("speaker_gpu").join("nvidia");
+    let mut paths: Vec<PathBuf> = std::env::split_paths(&env_path_with_bin_dir()).collect();
+    for package in ["cublas", "cuda_runtime", "cudnn", "cufft"] {
+        let dir = runtime.join(package).join("bin");
+        if dir.is_dir() && !paths.contains(&dir) { paths.push(dir); }
     }
+    if let Ok(path) = std::env::join_paths(paths) { cmd.env("PATH", path); }
     cmd.env("CLIPDIVE_DATA_DIR", resolve_data_dir());
     cmd.env("CLIPDIVE_MODELS_DIR", resolve_models_dir());
     cmd
@@ -585,6 +584,8 @@ fn setup_tools(app: Option<&AppHandle>) {
             == crate::core::whisper_worker::GpuVendor::Nvidia;
     let need_python_env = fresh_install || !has_usable_python_env();
     let need_speaker_gpu = (!speaker_runtime.join("onnxruntime").is_dir()
+        || !speaker_runtime.join("nvidia/cublas/bin/cublas64_12.dll").is_file()
+        || !speaker_runtime.join("nvidia/cuda_runtime/bin/cudart64_12.dll").is_file()
         || !speaker_runtime.join("nvidia/cudnn/bin/cudnn64_9.dll").is_file())
         && crate::core::whisper_worker::probe_gpu_status().vendor
             == crate::core::whisper_worker::GpuVendor::Nvidia;
@@ -666,7 +667,8 @@ fn setup_tools(app: Option<&AppHandle>) {
         install.args(["-m", "pip", "install", "--disable-pip-version-check",
             "--upgrade", "--no-deps", "--only-binary=:all:", "--target"])
             .arg(&speaker_runtime)
-            .args(["onnxruntime-gpu==1.23.2", "nvidia-cudnn-cu12==9.10.2.21", "nvidia-cufft-cu12>=11,<12"])
+            .args(["onnxruntime-gpu==1.23.2", "nvidia-cudnn-cu12==9.10.2.21", "nvidia-cufft-cu12>=11,<12",
+                   "nvidia-cublas-cu12>=12,<13", "nvidia-cuda-runtime-cu12>=12,<13"])
             .stdout(Stdio::null());
         if app.is_some() { install.stderr(Stdio::null()); }
         apply_low_priority_no_window(&mut install);
@@ -722,7 +724,6 @@ pub fn prepare_runtime() -> Result<(), String> {
     if !has_usable_python_env() { return Err("Python worker setup failed.".into()); }
     let nvidia = crate::core::whisper_worker::probe_gpu_status().vendor
         == crate::core::whisper_worker::GpuVendor::Nvidia;
-    if nvidia { super::clip_evaluator::prepare_models()?; }
     let workers = crate::core::whisper_worker::resolve_worker_script();
     let mut cmd = python_command();
     cmd.arg("-u").arg(workers.with_file_name("prepare_models.py"));

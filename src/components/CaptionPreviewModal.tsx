@@ -61,6 +61,8 @@ export interface CaptionModalPending {
 }
 
 interface CaptionPreviewModalProps {
+  drafts: Map<string, { cues: CustomCaptionCue[]; style: CaptionStyleConfig }>;
+  exportBlocked: boolean;
   active: boolean;
   pending: CaptionModalPending | null;
   segments: Segment[];
@@ -233,6 +235,8 @@ interface EditingCueTime {
 }
 
 export function CaptionPreviewModal({
+  drafts,
+  exportBlocked,
   active,
   pending,
   segments,
@@ -366,7 +370,9 @@ export function CaptionPreviewModal({
       selectedLanguage
     );
 
-    const initialCues = chunkTimedWordsToCues(words, dur, defaultWords);
+    const key = JSON.stringify([pending.clip.id, selectedLanguage, pending.startSec, pending.endSec]);
+    const draft = drafts.get(key);
+    const initialCues = draft?.cues ?? chunkTimedWordsToCues(words, dur, defaultWords);
     cuesRef.current = initialCues;
     setCues(initialCues);
     setSelectedCueId(null);
@@ -374,7 +380,7 @@ export function CaptionPreviewModal({
     setDragState(null);
     dragStateRef.current = null;
     pendingFocusCueIdRef.current = null;
-    const loadedStyle = loadSavedCaptionStyle(pending.aspectRatio, res.height);
+    const loadedStyle = draft?.style ?? loadSavedCaptionStyle(pending.aspectRatio, res.height);
     styleRef.current = loadedStyle;
     setStyle(loadedStyle);
     setPlayhead(0);
@@ -383,7 +389,10 @@ export function CaptionPreviewModal({
     setFrame(pending.preloadedFrame ?? null);
     setFrameError(null);
     lastScrolledCueIdRef.current = null;
-  }, [pending, segments, selectedLanguage]);
+    return () => {
+      drafts.set(key, { cues: cuesRef.current, style: styleRef.current });
+    };
+  }, [pending, segments, selectedLanguage, drafts]);
 
   // Fetch initial frame if not preloaded
   const fetchFrameAt = useCallback(async (absSec: number) => {
@@ -1776,7 +1785,11 @@ export function CaptionPreviewModal({
           </div>
         </div>
 
-        {/* Footer Actions: Cancel -> Reset to Auto -> Export Without Captions -> Export Clip with Captions */}
+        {exportBlocked && (
+          <p role="status" className="px-6 py-2 text-center text-xs studio-accent-text">
+            Export unlocks when processing finishes. You can close Studio and reopen this draft in the same session.
+          </p>
+        )}
         <div className="flex flex-wrap items-center justify-end gap-3 border-t border-white/[0.08] px-6 py-3.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <button
@@ -1784,7 +1797,7 @@ export function CaptionPreviewModal({
               onClick={onCancel}
               className="rounded-full border border-white/[0.12] bg-white/[0.05] px-4 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.1]"
             >
-              Cancel
+              Close
             </button>
             <button
               type="button"
@@ -1796,13 +1809,15 @@ export function CaptionPreviewModal({
             </button>
             <button
               type="button"
+              disabled={exportBlocked}
               onClick={() => onExportWithoutCaptions(pending)}
-              className="rounded-full border border-white/[0.14] bg-white/[0.08] px-4 py-2 text-xs font-semibold text-[#F5F5FA] transition-colors hover:bg-white/[0.16]"
+              className="disabled:opacity-40 disabled:cursor-not-allowed rounded-full border border-white/[0.14] bg-white/[0.08] px-4 py-2 text-xs font-semibold text-[#F5F5FA] transition-colors hover:bg-white/[0.16]"
             >
               Export Without Captions
             </button>
             <button
               type="button"
+              disabled={exportBlocked}
               onClick={() =>
                 onExportWithCaptions(
                   pending,
@@ -1812,7 +1827,7 @@ export function CaptionPreviewModal({
                   style
                 )
               }
-              className="inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-5 py-2 text-xs font-semibold transition-transform hover:scale-[1.02]"
+              className="disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 rounded-full studio-accent-pill px-5 py-2 text-xs font-semibold transition-transform hover:scale-[1.02]"
             >
               <Clapperboard className="h-3.5 w-3.5" />
               <span>Export Clip with Captions</span>

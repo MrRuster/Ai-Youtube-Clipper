@@ -405,6 +405,7 @@ where
         return Err("Cancelled by user".to_string());
     }
 
+    let private_download = cmd.get_args().any(|a| a == "--cookies-from-browser");
     AppLogger::emit_cmd_line("CMD", "info", format_cmd_for_log(&cmd));
     apply_bin_env(&mut cmd);
     apply_low_priority_no_window(&mut cmd);
@@ -453,7 +454,7 @@ where
                     }
                     cb_out(update);
                 } else {
-                    AppLogger::emit_cmd_line("YT-DLP", "stdout", line);
+                    if !private_download { AppLogger::emit_cmd_line("YT-DLP", "stdout", line); }
                 }
             });
         }
@@ -501,7 +502,7 @@ where
                     } else {
                         "YT-DLP"
                     };
-                    AppLogger::emit_cmd_line(src, "stderr", line);
+                    if !private_download { AppLogger::emit_cmd_line(src, "stderr", line); }
                 }
             });
         }
@@ -623,6 +624,30 @@ pub fn is_newer_semver(current: &str, latest: &str) -> bool {
 }
 
 pub struct Downloader;
+
+fn youtube_download_issue(output: &Output, signed_in: bool) -> Option<&'static str> {
+    if output.status.success() { return None; }
+    let error = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    if error.contains("http error 429") || error.contains("too many requests") {
+        return Some("YouTube is limiting requests. Pause downloads and try again later, or open a local file.");
+    }
+    if signed_in && ["cookie database", "cookies database", "could not find", "dpapi", "decrypt", "permission denied"]
+        .iter().any(|s| error.contains(*s)) {
+        return Some("YouTube sign-in: Browser cookies could not be read. Check the selected browser and profile, fully close it, or try Firefox or a local file.");
+    }
+    if ["not a bot", "sign in to confirm", "login required", "sign in to verify", "confirm your age", "use --cookies"]
+        .iter().any(|s| error.contains(*s)) {
+        return Some(if signed_in {
+            "YouTube sign-in: YouTube still requires verification. Check playback in the selected browser’s default profile, try later, or use a local file."
+        } else {
+            "YouTube sign-in: YouTube requires verification. Open the video, sign in and complete any checks in your browser."
+        });
+    }
+    if error.contains("private video") || error.contains("members-only") {
+        return Some("YouTube sign-in: This video is restricted. Continue only with an account that has access.");
+    }
+    None
+}
 
 impl Downloader {
     pub fn new() -> Self {
@@ -878,7 +903,7 @@ urls = sys.argv[2:]
 tmp_path = out_path + ".part"
 for u in urls:
     try:
-        req = urllib.request.Request(u, headers={"User-Agent": "ClipDive/0.7.0"})
+        req = urllib.request.Request(u, headers={"User-Agent": "ClipDive/0.8.0"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             if getattr(resp, "status", 200) != 200:
                 continue
@@ -1175,6 +1200,7 @@ sys.exit(1)
     pub fn fetch_audio<F, D>(
         &self,
         url_or_path: &str,
+        youtube_browser: Option<&str>,
         session_cache_dir: &Path,
         cancel_token: &Arc<CancellationToken>,
         progress_callback: F,
@@ -1288,19 +1314,41 @@ sys.exit(1)
 
         let output_template = session_cache_dir.join("audio.%(ext)s");
         let info_json_path = session_cache_dir.join("audio.info.json");
-        let target_url = url_or_path.trim().to_string();
+        let input = url_or_path.trim();
+        let video = super::library::extract_youtube_video_id(input);
+        let target_url = if let Some(browser) = youtube_browser {
+            if !matches!(browser, "firefox" | "chrome" | "edge" | "brave") {
+                return Err("Unsupported browser.".into());
+            }
+            let host = tauri::Url::parse(input).ok().and_then(|u| u.host_str().map(str::to_owned));
+            if !matches!(host.as_deref(), Some("youtu.be" | "www.youtu.be" | "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com")) {
+                return Err("Browser sign-in requires a YouTube video link.".into());
+            }
+            let id = video.as_ref().filter(|id| id.len() == 11 && id.is_ascii())
+                .ok_or("Please paste a direct YouTube video link.")?;
+            format!("https://www.youtube.com/watch?v={id}")
+        } else {
+            input.to_owned()
+        };
 
         // Turn eligible direct YouTube audio into native DASH fragments. Keep the
         // same audio format and retry using ordinary HTTP if a CDN rejects ranges.
         let build_audio_cmd = |fragmented: bool| -> Command {
             let (mut cmd, _) = ytdlp_command();
             cmd.args(YTDLP_PROGRESS_ARGS);
+            cmd.args(["--ignore-config", "--encoding", "utf-8"]);
+            if let Some(browser) = youtube_browser {
+                // Do not write full authenticated metadata or export a cookie jar.
+                cmd.args(["--cookies-from-browser", browser, "--no-simulate", "--print",
+                    "after_move:CLIPDIVE_META:%(.{title,uploader,channel,channel_id,uploader_id,thumbnail,duration})j"]);
+            } else {
+                cmd.arg("--write-info-json");
+            }
             cmd.args([
                 // Prefer speech-transparent Opus (~70 kbps, ~46% smaller than 132 kbps m4a) with safe fallbacks.
                 "-f", "bestaudio[acodec^=opus][abr<=80]/bestaudio[acodec^=opus]/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
                 "--no-playlist",
                 "--no-warnings",
-                "--write-info-json",
                 "--buffer-size", "256K",
                 "--throttled-rate", "100K",
                 "--abort-on-unavailable-fragments",
@@ -1316,7 +1364,7 @@ sys.exit(1)
                 // A partial DASH file must never be resumed as a plain HTTP file.
                 cmd.args(["--no-continue", "--http-chunk-size", "10M"]);
             }
-            cmd.arg("-o").arg(&output_template).arg(&target_url);
+            cmd.arg("-o").arg(&output_template).arg("--").arg(&target_url);
             cmd
         };
 
@@ -1372,6 +1420,12 @@ sys.exit(1)
         };
 
         if !dl_output.status.success() && !cancel_token.is_cancelled() {
+            if video.is_some() {
+                if let Some(reason) = youtube_download_issue(&dl_output, youtube_browser.is_some()) {
+                    emit_failure("Media Download", reason);
+                    return Err(reason.into());
+                }
+            }
             AppLogger::warn("Fragment download failed. Retrying with native HTTP...");
             progress_cb(0.0, "Retrying audio download...".to_string());
             dl_output = run_audio_download(false).map_err(|e| {
@@ -1381,17 +1435,24 @@ sys.exit(1)
         }
 
         if !dl_output.status.success() {
-            let err = format!(
-                "yt-dlp native audio download failed: {}",
-                String::from_utf8_lossy(&dl_output.stderr)
-            );
+            let err = video.as_ref().and_then(|_| youtube_download_issue(&dl_output, youtube_browser.is_some()))
+                .map(str::to_owned).unwrap_or_else(|| {
+                    if youtube_browser.is_some() {
+                        "YouTube sign-in: Download failed. Check browser playback, update yt-dlp, or use a local file.".to_owned()
+                    } else {
+                        format!("yt-dlp native audio download failed: {}", String::from_utf8_lossy(&dl_output.stderr))
+                    }
+                });
             emit_failure("Media Download", &err);
             return Err(err);
         }
 
-        let meta_val: Option<Value> = std::fs::read_to_string(&info_json_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let meta_val: Option<Value> = if youtube_browser.is_some() {
+            String::from_utf8_lossy(&dl_output.stdout).lines()
+                .find_map(|s| serde_json::from_str(s.strip_prefix("CLIPDIVE_META:")?).ok())
+        } else {
+            std::fs::read_to_string(&info_json_path).ok().and_then(|s| serde_json::from_str(&s).ok())
+        };
         let _ = std::fs::remove_file(&info_json_path);
 
         let title = meta_val

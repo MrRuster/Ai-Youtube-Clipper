@@ -107,8 +107,17 @@ impl MediaServer {
     pub fn set_active_file(&self, path: Option<PathBuf>) {
         if let Ok(mut guard) = self.active_file.lock() {
             *guard = path;
+            self.version.fetch_add(1, Ordering::SeqCst);
         }
-        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    // Saving the same bytes to the library must not reload an active preview.
+    pub fn relocate_active_file(&self, original: &std::path::Path, saved: PathBuf) {
+        if let Ok(mut guard) = self.active_file.lock() {
+            if guard.as_deref() == Some(original) {
+                *guard = Some(saved);
+            }
+        }
     }
 
     pub fn stream_url(&self) -> Option<String> {

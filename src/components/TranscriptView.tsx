@@ -224,14 +224,16 @@ export function TranscriptView({
               <span>Timestamps</span>
             </label>
 
-            <label className="flex h-10 cursor-pointer items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.04] px-3.5 text-xs font-medium text-zinc-300 hover:text-[#F5F5FA]">
-              <input
-                type="checkbox"
-                checked={includePeaks}
-                onChange={(e) => onTogglePeaks(e.target.checked)}
-              />
-              <span>Audio Peaks</span>
-            </label>
+            {visiblePeaks.length > 0 && (
+              <label className="flex h-10 cursor-pointer items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.04] px-3.5 text-xs font-medium text-zinc-300 hover:text-[#F5F5FA]">
+                <input
+                  type="checkbox"
+                  checked={includePeaks}
+                  onChange={(e) => onTogglePeaks(e.target.checked)}
+                />
+                <span>Audio Peaks</span>
+              </label>
+            )}
 
             <label
               title="Split mixed-language lines by timestamp and hide speech in other languages from transcript & auto clips"

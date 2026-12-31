@@ -32,6 +32,8 @@ interface CommandOmnibarProps {
   onSelectModel: (model: WhisperModelId) => void;
   selectedLanguage: LanguageMode;
   onSelectLanguage: (lang: LanguageMode) => void;
+  transcriptionOnly: boolean;
+  onTranscriptionOnly: (enabled: boolean) => void;
   ignoreOtherLanguage: boolean;
   onToggleIgnoreOtherLanguage: (val: boolean) => void;
   isProcessing: boolean;
@@ -56,6 +58,8 @@ export function CommandOmnibar({
   onSelectModel,
   selectedLanguage,
   onSelectLanguage,
+  transcriptionOnly,
+  onTranscriptionOnly,
   ignoreOtherLanguage,
   onToggleIgnoreOtherLanguage,
   isProcessing,
@@ -363,6 +367,12 @@ export function CommandOmnibar({
                   className=""
                 />
                 <span className="font-medium">Ignore Other Language</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 rounded-2xl px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/[0.06]"
+                title="Skip audio peak detection for new transcriptions">
+                <input type="checkbox" checked={transcriptionOnly} disabled={isProcessing}
+                  onChange={e => onTranscriptionOnly(e.target.checked)} />
+                Transcription only
               </label>
             </div>
           </motion.div>

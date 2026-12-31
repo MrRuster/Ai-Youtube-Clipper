@@ -105,7 +105,7 @@ def ensure_speaker_model(custom_path: str | None = None) -> str | None:
     for url in MODEL_URLS:
         try:
             emit({"type": "status", "message": "Downloading lightweight voiceprint model (~25 MB)..."})
-            req = urllib.request.Request(url, headers={"User-Agent": "ClipDive/0.7.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "ClipDive/0.8.0"})
             with urllib.request.urlopen(req, timeout=45) as resp, open(tmp_target, "wb") as out_f:
                 while True:
                     chunk = resp.read(256 * 1024)
@@ -158,7 +158,7 @@ def create_ort_session(model_path: str):
 
     opts = ort.SessionOptions()
     opts.log_severity_level = 3
-    opts.intra_op_num_threads = 2
+    opts.intra_op_num_threads = max(1, min(4, int(os.getenv("CLIPDIVE_SPEAKER_THREADS", "2"))))
     opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
     opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
     opts.inter_op_num_threads = 1

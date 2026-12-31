@@ -170,8 +170,29 @@ def _load_whisper_offline_first(WhisperModel, model_name: str, device: str, comp
         raise
 
 
+def _prefetch_efficiency(enabled: bool) -> bool:
+    """Scope Windows 11 EcoQoS to this decoder thread, never the CUDA worker."""
+    if sys.platform != "win32" or sys.getwindowsversion().build < 22000:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetCurrentThread.restype = wintypes.HANDLE
+        set_info = kernel.SetThreadInformation
+        set_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        set_info.restype = wintypes.BOOL
+        # THREAD_POWER_THROTTLING_STATE: version, control mask, state mask.
+        # Clear both masks to return scheduling to Windows.
+        state = (wintypes.DWORD * 3)(1, int(enabled), int(enabled))
+        return bool(set_info(kernel.GetCurrentThread(), 3, ctypes.byref(state), ctypes.sizeof(state)))
+    except (AttributeError, OSError, ctypes.ArgumentError):
+        return False
+
+
 def load_faster_whisper_model(WhisperModel, model_name: str, device: str, compute_type: str):
-    """Load WhisperModel offline-first with strict <= 7,500 MB VRAM and explicit CUDA error reporting."""
+    """Load WhisperModel offline-first with host-managed VRAM budgeting and explicit CUDA error reporting."""
     emit({"type": "status", "message": f"Loading cached model ({model_name})..."})
     if device == "cpu":
         cpu_threads = max(2, min(8, os.cpu_count() or 4))
@@ -190,7 +211,7 @@ def load_faster_whisper_model(WhisperModel, model_name: str, device: str, comput
             cuda_ladder.append(candidate)
 
     try:
-        cuda_cpu_threads = max(1, min(4, int(os.environ.get("CLIPDIVE_WHISPER_CPU_THREADS", "2"))))
+        cuda_cpu_threads = max(1, min(6, int(os.environ.get("CLIPDIVE_WHISPER_CPU_THREADS", "2"))))
     except ValueError:
         cuda_cpu_threads = 2
 
@@ -622,7 +643,9 @@ def _split_and_filter_segment_words(
 
 def normalize_transcript_for_language(text: str, language_mode: str) -> str:
     mode = (language_mode or "en").strip().lower()
-    if mode == "hinglish":
+    # Preserve the original speech for analysis. ClipDive romanizes the
+    # transcript at the display/export boundary. Standalone usage is unchanged.
+    if mode == "hinglish" and os.getenv("CLIPDIVE_NATIVE_TRANSCRIPT") != "1":
         return devanagari_to_hinglish(text)
     return text
 
@@ -776,6 +799,10 @@ def run_faster_whisper(
             ),
         })
     use_batched = active_device == "cuda"
+    # Rust sizes larger batches for int8_float16. A fallback precision can
+    # require additional workspace, so keep its previous ceiling.
+    if use_batched and active_compute != "int8_float16":
+        batch_size = min(batch_size, 8)
     emit({
         "type": "status",
         "message": (
@@ -843,8 +870,22 @@ def run_faster_whisper(
             total_duration = probed_duration
             info_emitted = False
             vad_chunk_length = getattr(model.feature_extractor, "chunk_length", 30) or 30
+            initial_wait = later_wait = transcribe_secs = 0.0
+            vad_hits = 0
+
+            eco_active = False
+            eco_allowed = True
 
             def decode_chunk_with_vad(offset_sec: float, duration_sec: float):
+                nonlocal eco_active, eco_allowed
+                # Run startup at normal speed. Only lower priority for lookahead.
+                if offset_sec > 0 and eco_allowed and not eco_active:
+                    eco_active = _prefetch_efficiency(True)
+                    if not eco_active:
+                        eco_allowed = False
+                elif eco_active and not eco_allowed:
+                    _prefetch_efficiency(False)
+                    eco_active = False
                 audio = decode_audio_chunk_f32(audio_path, offset_sec, duration_sec)
                 speech_ts = None
                 if use_batched and audio.size > 0:
@@ -859,22 +900,33 @@ def run_faster_whisper(
                         speech_ts = None
                 return audio, speech_ts
 
+            # Keep one decoder and a bounded queue. Extra RAM can absorb
+            # variations in decoding time without extra simultaneous VAD jobs.
+            depth = 2 if os.getenv("CLIPDIVE_PREFETCH") == "2" else 1
             with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
-                next_future = prefetch_pool.submit(
-                    decode_chunk_with_vad, 0.0, CHUNK_DURATION_SEC
-                )
+                def prepare(index):
+                    offset = index * CHUNK_DURATION_SEC
+                    length = min(CHUNK_DURATION_SEC, max(1.0, total_duration - offset))
+                    return prefetch_pool.submit(decode_chunk_with_vad, offset, length)
+
+                pending = {i: prepare(i) for i in range(min(depth, num_chunks))}
 
                 for chunk_idx in range(num_chunks):
                     chunk_offset = chunk_idx * CHUNK_DURATION_SEC
                     chunk_len = min(CHUNK_DURATION_SEC, max(1.0, total_duration - chunk_offset))
-                    chunk_audio, prefetched_vad = next_future.result()
+                    wait_start = time.perf_counter()
+                    chunk_audio, prefetched_vad = pending.pop(chunk_idx).result()
+                    if chunk_idx == 0:
+                        initial_wait = time.perf_counter() - wait_start
+                    else:
+                        waited = time.perf_counter() - wait_start
+                        later_wait += waited
+                        if waited > 0.35:
+                            # Avoid starving GPU inference when decoding falls behind.
+                            eco_allowed = False
 
-                    if chunk_idx + 1 < num_chunks:
-                        next_offset = (chunk_idx + 1) * CHUNK_DURATION_SEC
-                        next_len = min(CHUNK_DURATION_SEC, max(1.0, total_duration - next_offset))
-                        next_future = prefetch_pool.submit(
-                            decode_chunk_with_vad, next_offset, next_len
-                        )
+                    if chunk_idx + depth < num_chunks:
+                        pending[chunk_idx + depth] = prepare(chunk_idx + depth)
 
                     emit({
                         "type": "status",
@@ -889,6 +941,7 @@ def run_faster_whisper(
                         del chunk_audio, prefetched_vad
                         continue
 
+                    chunk_start = time.perf_counter()
                     if use_batched:
                         if prefetched_vad is not None:
                             # Reuse prefetched Silero VAD timestamps so faster-whisper still runs
@@ -896,7 +949,9 @@ def run_faster_whisper(
                             orig_get_speech_ts = fw_transcribe.get_speech_timestamps
 
                             def _use_prefetched_vad(audio, vad_options=None, sampling_rate=16000, **kw):
+                                nonlocal vad_hits
                                 if audio is chunk_audio:
+                                    vad_hits += 1
                                     return prefetched_vad
                                 return orig_get_speech_ts(
                                     audio, vad_options=vad_options, sampling_rate=sampling_rate, **kw
@@ -937,8 +992,19 @@ def run_faster_whisper(
                         })
 
                     emit_transcribed_segments(segments, chunk_offset, total_duration)
+                    transcribe_secs += time.perf_counter() - chunk_start
                     del chunk_audio, prefetched_vad
 
+            emit({
+                "type": "diagnostics",
+                "message": (
+                    f"Whisper timing: device={active_device}, precision={active_compute}, "
+                    f"batch limit={batch_size if use_batched else 1}, beams={beam_size}, prefetch={depth}, "
+                    f"first chunk wait={initial_wait:.2f}s, later audio waits={later_wait:.2f}s, "
+                    f"transcription + alignment + output={transcribe_secs:.2f}s, "
+                    f"reused speech detection={vad_hits}/{num_chunks}"
+                ),
+            })
             detected_lang = reported_language_label(language_mode, lang_code)
         else:
             emit({"type": "status", "message": "Transcribing audio..."})

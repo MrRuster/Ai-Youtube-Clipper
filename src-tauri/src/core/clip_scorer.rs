@@ -755,7 +755,7 @@ pub fn filter_existing_clips_by_language(
                     .split_whitespace()
                     .filter(|w| w.len() >= 3)
                     .collect();
-                if clip.ai_score.is_none() && !title_tokens.is_empty() {
+                if !clip.id.starts_with("peak-") && clip.ai_score.is_none() && !title_tokens.is_empty() {
                     let preview_lower = new_preview.to_lowercase();
                     let surviving = title_tokens
                         .iter()

@@ -53,17 +53,9 @@ and font assets below remain subject to their respective licenses.
 - yt-dlp — source under the Unlicense. The separately downloaded Windows
   PyInstaller executable is GPLv3+ (https://github.com/yt-dlp/yt-dlp#license).
   https://github.com/yt-dlp/yt-dlp
-- llama.cpp (ggml-org/llama.cpp Windows CUDA runtime) — MIT License
-  https://github.com/ggml-org/llama.cpp
-  (Runtime archives may include LLVM OpenMP / libomp under Apache-2.0 WITH LLVM-exception
-  and NVIDIA CUDA Runtime redistributables subject to NVIDIA's End User License Agreement.)
 
 5. AI Models (Downloaded on Demand, Unmodified)
 -----------------------------------------------
-- Gemma 4 GGUF weights (unsloth/gemma-4-E4B-it-GGUF / unsloth/gemma-4-E2B-it-GGUF)
-  * Base models by Google (google/gemma-4-E4B-it / google/gemma-4-E2B-it);
-    GGUF quantizations by Unsloth (https://huggingface.co/unsloth).
-  * License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
 - Whisper speech recognition models (via faster-whisper / Hugging Face Hub)
   — MIT License (OpenAI Whisper weights / Systran and Mobius Labs CTranslate2 conversions)
 - WeSpeaker ResNet34 ONNX (wespeaker_en_voxceleb_resnet34_LM.onnx)

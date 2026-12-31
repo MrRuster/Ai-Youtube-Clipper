@@ -491,7 +491,7 @@ export function ClipCard({
 
           <button
             type="button"
-            disabled={isProcessing || isExportingThis}
+            disabled={(isProcessing && !burnCaptions) || isExportingThis}
             onClick={() =>
               onExportClip(
                 clip,
@@ -513,7 +513,7 @@ export function ClipCard({
             ) : (
               <>
                 <Clapperboard className="h-4 w-4" />
-                <span>Clip It</span>
+                <span>{isProcessing ? (burnCaptions ? "Edit captions" : "Export on hold") : "Clip It"}</span>
               </>
             )}
           </button>

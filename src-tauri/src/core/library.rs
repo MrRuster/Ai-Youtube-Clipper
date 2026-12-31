@@ -427,7 +427,9 @@ pub fn save_session(
     std::fs::write(&transcript_json_path, &json_bytes)
         .map_err(|e| format!("Failed to write transcript.json: {}", e))?;
 
-    let plain_txt = Exporter::transcript_to_txt(segments, peaks, true, true);
+    let display = (selected_language.as_deref() == Some("hinglish"))
+        .then(|| super::clip_scorer::convert_segments_to_hinglish(segments));
+    let plain_txt = Exporter::transcript_to_txt(display.as_deref().unwrap_or(segments), peaks, true, true);
     let transcript_txt_path = session_dir.join("transcript.txt");
     std::fs::write(&transcript_txt_path, plain_txt.as_bytes())
         .map_err(|e| format!("Failed to write transcript.txt: {}", e))?;
@@ -521,6 +523,7 @@ pub fn update_session_clips(
     library_root: &Path,
     id: &str,
     clips: &[ClipCandidate],
+    markers: Option<&[AudioPeak]>,
 ) -> Result<(), String> {
     let id = validate_session_id(id)?;
     let dir = library_root.join(id);
@@ -534,6 +537,15 @@ pub fn update_session_clips(
     let mut transcript_data: LibraryTranscriptData = serde_json::from_str(&transcript_str)
         .map_err(|e| format!("Failed to parse transcript.json: {}", e))?;
     transcript_data.clips = clips.to_vec();
+    if let Some(peaks) = markers {
+        transcript_data.peaks = peaks.to_vec();
+        let display = std::fs::read(dir.join("meta.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<LibraryMeta>(&bytes).ok())
+            .filter(|meta| meta.selected_language.as_deref() == Some("hinglish"))
+            .map(|_| super::clip_scorer::convert_segments_to_hinglish(&transcript_data.segments));
+        let text = Exporter::transcript_to_txt(display.as_deref().unwrap_or(&transcript_data.segments), peaks, true, true);
+        std::fs::write(dir.join("transcript.txt"), text).map_err(|e| e.to_string())?;
+    }
 
     let updated_transcript = serde_json::to_vec_pretty(&transcript_data)
         .map_err(|e| format!("Failed to serialize updated transcript.json: {}", e))?;
@@ -544,6 +556,7 @@ pub fn update_session_clips(
     if let Ok(meta_str) = std::fs::read_to_string(&meta_path) {
         if let Ok(mut meta) = serde_json::from_str::<LibraryMeta>(&meta_str) {
             meta.clips_count = clips.len();
+            meta.peaks_count = transcript_data.peaks.len();
             if let Ok(updated_meta) = serde_json::to_string_pretty(&meta) {
                 let _ = std::fs::write(&meta_path, updated_meta);
             }
@@ -555,6 +568,7 @@ pub fn update_session_clips(
     for entry in &mut entries {
         if entry.id == id {
             entry.clips_count = clips.len();
+            entry.peaks_count = transcript_data.peaks.len();
         }
     }
     write_index(library_root, &entries)?;
@@ -591,7 +605,9 @@ pub fn update_session_reprocessed(
     std::fs::write(&transcript_json_path, &json_bytes)
         .map_err(|e| format!("Failed to write transcript.json: {}", e))?;
 
-    let plain_txt = Exporter::transcript_to_txt(segments, peaks, true, true);
+    let display = (selected_language.as_deref() == Some("hinglish"))
+        .then(|| super::clip_scorer::convert_segments_to_hinglish(segments));
+    let plain_txt = Exporter::transcript_to_txt(display.as_deref().unwrap_or(segments), peaks, true, true);
     let transcript_txt_path = dir.join("transcript.txt");
     std::fs::write(&transcript_txt_path, plain_txt.as_bytes())
         .map_err(|e| format!("Failed to write transcript.txt: {}", e))?;

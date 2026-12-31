@@ -1,7 +1,7 @@
 //! Adaptive hardware profile detection (physical CPU cores, host RAM, GPU VRAM).
 //!
-//! Scales ClipDive automatically from older laptops (cool, low thread counts, smaller models)
-//! to stronger desktops (bigger batches, faster KV cache, GPU-resident embeddings) without
+//! Scales ClipDive automatically from older laptops (cool, low thread counts, smaller batches)
+//! to stronger desktops with larger transcription batches without
 //! pinning all logical cores or spilling VRAM/RAM on Windows.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,22 +29,12 @@ pub struct HardwareProfile {
     pub total_ram_bytes: u64,
     pub avail_ram_bytes: u64,
     pub avail_vram_bytes: u64,
-    pub llama_threads: usize,
-    pub llama_batch_size: usize,
-    pub llama_ubatch_size: usize,
-    pub llama_cache_ram_mib: usize,
-    pub llama_offload_embd: bool,
-    pub llama_kv_type: &'static str,
-    pub prefer_compact_llm: bool,
     pub whisper_cpu_threads: usize,
 }
 
 const LOW_RAM_THRESHOLD_BYTES: u64 = 11_000_000_000; // ~8 GB RAM class systems
-const HIGH_RAM_THRESHOLD_BYTES: u64 = 28_000_000_000; // ~32 GB RAM class systems
-const MIN_AVAIL_RAM_FOR_E4B_BYTES: u64 = 3_500_000_000; // keep headroom for 2.73 GB lookup tables
+pub const RAM_RESERVE: u64 = 2 << 30;
 const BALANCED_MIN_VRAM_BYTES: u64 = 4_500_000_000;
-const F16_KV_MIN_VRAM_BYTES: u64 = 5_100_000_000;
-const OFFLOAD_EMBD_MIN_VRAM_BYTES: u64 = 10_000_000_000; // 12 GB+ GPUs only
 
 impl HardwareProfile {
     pub fn compute(
@@ -57,57 +47,21 @@ impl HardwareProfile {
         let logical = logical_cores.max(1);
         let phys = physical_cores.clamp(1, logical);
 
-        // If total RAM is unknown (0), do not falsely force E2B.
-        let low_ram = total_ram_bytes > 0 && total_ram_bytes < LOW_RAM_THRESHOLD_BYTES;
-        let tight_avail_ram = avail_ram_bytes > 0 && avail_ram_bytes < MIN_AVAIL_RAM_FOR_E4B_BYTES;
-        let prefer_compact_llm = low_ram || tight_avail_ram;
-
-        let tier = if phys >= 8
-            && total_ram_bytes >= HIGH_RAM_THRESHOLD_BYTES
-            && avail_vram_bytes >= OFFLOAD_EMBD_MIN_VRAM_BYTES
-        {
-            HardwareTier::HighEnd
-        } else if phys >= 6
-            && (total_ram_bytes == 0 || total_ram_bytes >= LOW_RAM_THRESHOLD_BYTES)
-            && avail_vram_bytes >= BALANCED_MIN_VRAM_BYTES
-        {
-            HardwareTier::Balanced
-        } else {
+        let ram_pressure = (total_ram_bytes != 0 && total_ram_bytes < LOW_RAM_THRESHOLD_BYTES)
+            || (avail_ram_bytes != 0 && avail_ram_bytes < 5_000_000_000);
+        let tier = if ram_pressure || avail_vram_bytes < BALANCED_MIN_VRAM_BYTES {
             HardwareTier::Low
+        } else if avail_vram_bytes >= 6_500_000_000 {
+            HardwareTier::HighEnd
+        } else {
+            HardwareTier::Balanced
         };
 
-        let (
-            llama_threads,
-            llama_batch_size,
-            llama_ubatch_size,
-            llama_cache_ram_mib,
-            llama_offload_embd,
-            llama_kv_type,
-            whisper_cpu_threads,
-        ) = match tier {
-            HardwareTier::HighEnd => (
-                phys.saturating_sub(2).clamp(2, 6),
-                2048,
-                512,
-                512,
-                true,
-                "f16",
-                4,
-            ),
-            HardwareTier::Balanced => (
-                phys.saturating_sub(1).clamp(2, 4),
-                1024,
-                512,
-                0,
-                false,
-                if avail_vram_bytes >= F16_KV_MIN_VRAM_BYTES {
-                    "f16"
-                } else {
-                    "q8_0"
-                },
-                2,
-            ),
-            HardwareTier::Low => (2, 512, 256, 0, false, "q8_0", 2),
+        // GPU inference needs helper threads, not a worker per logical CPU.
+        // Leave room for the UI, audio decoding and desktop workloads.
+        let whisper_cpu_threads = match phys {
+            6..=8 if !ram_pressure => 3,
+            _ => phys.div_ceil(3).clamp(1, 6),
         };
 
         Self {
@@ -117,38 +71,10 @@ impl HardwareProfile {
             total_ram_bytes,
             avail_ram_bytes,
             avail_vram_bytes,
-            llama_threads,
-            llama_batch_size,
-            llama_ubatch_size,
-            llama_cache_ram_mib,
-            llama_offload_embd,
-            llama_kv_type,
-            prefer_compact_llm,
             whisper_cpu_threads,
         }
     }
 
-    pub fn summary(&self) -> String {
-        let total_gb = self.total_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        let avail_ram_gb = self.avail_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        let avail_vram_gb = self.avail_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        format!(
-            "tier={}, cores={} phys/{} logical, ram={:.1}/{:.1} GiB free, vram_budget={:.2} GiB, llama(t={}, b={}/{}, kv={}, embd_gpu={}, cram={} MiB), whisper_t={}",
-            self.tier.as_str(),
-            self.physical_cores,
-            self.logical_cores,
-            avail_ram_gb,
-            total_gb,
-            avail_vram_gb,
-            self.llama_threads,
-            self.llama_batch_size,
-            self.llama_ubatch_size,
-            self.llama_kv_type,
-            self.llama_offload_embd,
-            self.llama_cache_ram_mib,
-            self.whisper_cpu_threads,
-        )
-    }
 }
 
 pub fn detect(avail_vram_bytes: u64) -> HardwareProfile {
@@ -161,7 +87,7 @@ pub fn detect(avail_vram_bytes: u64) -> HardwareProfile {
 }
 
 #[cfg(windows)]
-fn detect_ram_bytes() -> Option<(u64, u64)> {
+pub(super) fn detect_ram_bytes() -> Option<(u64, u64)> {
     #[repr(C)]
     #[derive(Default)]
     struct MemoryStatusEx {
@@ -194,7 +120,7 @@ fn detect_ram_bytes() -> Option<(u64, u64)> {
 }
 
 #[cfg(not(windows))]
-fn detect_ram_bytes() -> Option<(u64, u64)> {
+pub(super) fn detect_ram_bytes() -> Option<(u64, u64)> {
     None
 }
 
@@ -265,40 +191,30 @@ mod tests {
     fn picks_balanced_profile_for_6core_16gb_8gb_gpu() {
         let p = HardwareProfile::compute(6, 12, 17 * GB, 8 * GB, 6_000_000_000);
         assert_eq!(p.tier, HardwareTier::Balanced);
-        assert_eq!(p.llama_threads, 4);
-        assert_eq!(p.llama_batch_size, 1024);
-        assert_eq!(p.llama_ubatch_size, 512);
-        assert_eq!(p.llama_cache_ram_mib, 0);
-        assert!(!p.llama_offload_embd);
-        assert_eq!(p.llama_kv_type, "f16");
-        assert!(!p.prefer_compact_llm);
+        assert_eq!(p.whisper_cpu_threads, 3);
+    }
+
+    #[test]
+    fn picks_low_profile_for_old_8gb_laptop() {
+        let p = HardwareProfile::compute(4, 8, 8 * GB, 3 * GB, 4_000_000_000);
+        assert_eq!(p.tier, HardwareTier::Low);
         assert_eq!(p.whisper_cpu_threads, 2);
     }
 
     #[test]
-    fn picks_low_profile_and_compact_model_for_old_8gb_laptop() {
-        let p = HardwareProfile::compute(4, 8, 8 * GB, 3 * GB, 4_000_000_000);
-        assert_eq!(p.tier, HardwareTier::Low);
-        assert_eq!(p.llama_threads, 2);
-        assert_eq!(p.llama_batch_size, 512);
-        assert_eq!(p.llama_ubatch_size, 256);
-        assert!(!p.llama_offload_embd);
-        assert_eq!(p.llama_kv_type, "q8_0");
-        assert!(p.prefer_compact_llm);
-        assert_eq!(p.whisper_cpu_threads, 2);
+    fn sizes_cpu_and_gpu_independently() {
+        for (cores, whisper) in [(1, 1), (6, 3), (8, 3), (10, 4), (20, 6)] {
+            let p = HardwareProfile::compute(cores, cores * 2, 16 * GB, 8 * GB, 13 * GB);
+            assert_eq!(p.whisper_cpu_threads, whisper);
+        }
+        let busy = HardwareProfile::compute(20, 40, 64 * GB, 4 * GB, 6 * GB);
+        assert_eq!(busy.tier, HardwareTier::Low);
     }
 
     #[test]
     fn unlocks_high_end_profile_on_workstation() {
         let p = HardwareProfile::compute(12, 24, 34 * GB, 24 * GB, 16_000_000_000);
         assert_eq!(p.tier, HardwareTier::HighEnd);
-        assert_eq!(p.llama_threads, 6);
-        assert_eq!(p.llama_batch_size, 2048);
-        assert_eq!(p.llama_ubatch_size, 512);
-        assert_eq!(p.llama_cache_ram_mib, 512);
-        assert!(p.llama_offload_embd);
-        assert_eq!(p.llama_kv_type, "f16");
-        assert!(!p.prefer_compact_llm);
         assert_eq!(p.whisper_cpu_threads, 4);
     }
 }

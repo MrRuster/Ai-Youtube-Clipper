@@ -18,7 +18,6 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
-use core::audio_dsp::AudioDspAnalyzer;
 use core::bin_manager::{
     current_setup_status, init_bin_dir, is_setup_in_progress, resolve_ffprobe,
     start_background_tool_setup, wait_for_setup, ToolsSetupProgressPayload,
@@ -33,13 +32,13 @@ use core::exporter::Exporter;
 use core::library::{
     delete_session, delete_session_audio, extract_youtube_video_id, find_existing_session,
     find_session_audio_file, list_library, load_session_by_id, resolve_source_identity,
-    resolve_voiceprints_dir, save_session, update_session_clips, update_session_reprocessed,
+    save_session, update_session_clips, update_session_reprocessed,
     update_session_thumbnail, validate_session_id, write_session_custom_clips, SourceIdentity,
 };
 use core::whisper_worker::{
     init_runtime_paths, is_installed_app_dir, probe_gpu_status, probe_whisper_status,
-    resolve_crash_log_path, resolve_data_dir, resolve_session_cache_dir, ClipEvaluatorRunner,
-    GpuInfo, GpuVendor, SpeakerDiarizerRunner, WhisperProbeResult, WhisperWorkerRunner,
+    resolve_crash_log_path, resolve_data_dir, resolve_session_cache_dir,
+    GpuInfo, GpuVendor, WhisperProbeResult, WhisperWorkerRunner,
     WorkerStreamEvent,
 };
 
@@ -216,6 +215,7 @@ pub struct StartTranscriptionResult {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FindMoreClipsResponse {
+    pub peaks: Vec<AudioPeak>,
     pub added_clips: Vec<ClipCandidate>,
     pub all_clips: Vec<ClipCandidate>,
     pub exhausted: bool,
@@ -275,6 +275,7 @@ pub enum PipelineEventPayload {
         detected_language: Option<String>,
         segments: Vec<Segment>,
     },
+    ClipFound { run_id: u64, clip: ClipCandidate },
     ClipsReady {
         run_id: u64,
         selection_error: Option<String>,
@@ -615,10 +616,13 @@ async fn start_transcription(
     state: State<'_, AppState>,
     url_or_path: String,
     model: String,
+    transcription_only: Option<bool>,
+    youtube_browser: Option<String>,
     language: Option<String>,
     ignore_other_language: Option<bool>,
     run_id: Option<u64>,
 ) -> Result<StartTranscriptionResult, String> {
+    let transcription_only = transcription_only.unwrap_or(false);
     let trimmed = url_or_path.trim().to_string();
     if trimmed.is_empty() {
         return Err("Please enter a link or select a video/audio file first.".to_string());
@@ -769,7 +773,6 @@ async fn start_transcription(
         let total_start = Instant::now();
         let session_cache_dir = resolve_session_cache_dir();
         let downloader = Downloader::new();
-        let audio_dsp = AudioDspAnalyzer::new();
         let whisper_runner = WhisperWorkerRunner::new();
 
         // Stage 1: MP3-first extraction/download
@@ -779,6 +782,7 @@ async fn start_transcription(
         let dl_id = format!("media-{}", run_id);
         let media = match downloader.fetch_audio(
             &trimmed,
+            youtube_browser.as_deref(),
             &session_cache_dir,
             &token,
             move |pct, msg| {
@@ -866,18 +870,20 @@ async fn start_transcription(
             },
         );
 
-        let prepared = audio_dsp.during_transcription(&media.audio_path, &token, Vec::new(), || {
-            whisper_runner.transcribe(
-                &media.audio_path,
-                &whisper_choice,
-                &language_mode,
-                app_state.ignore_other_language.load(Ordering::SeqCst),
-                &session_cache_dir,
-                &token,
-                whisper_events(app.clone(), run_id),
-            )
-        });
-        let (mut transcript_result, transcription_secs, peaks, peak_detection_secs) = match prepared {
+        if token.is_cancelled() {
+            finish_cancelled(&app, run_id, &token);
+            return;
+        }
+        let transcription_start = Instant::now();
+        let transcript_result = match whisper_runner.transcribe(
+            &media.audio_path,
+            &whisper_choice,
+            &language_mode,
+            app_state.ignore_other_language.load(Ordering::SeqCst),
+            &session_cache_dir,
+            &token,
+            whisper_events(app.clone(), run_id),
+        ) {
             Ok(tr) => tr,
             Err(_) if token.is_cancelled() => {
                 finish_cancelled(&app, run_id, &token);
@@ -890,6 +896,7 @@ async fn start_transcription(
                 return;
             }
         };
+        let transcription_secs = transcription_start.elapsed().as_secs_f64();
 
         if app_state.current_run_id.load(Ordering::SeqCst) != run_id || token.is_cancelled() {
             if token.is_cancelled() {
@@ -898,74 +905,6 @@ async fn start_transcription(
             return;
         }
 
-        if let Ok(mut saved) = app_state.peaks.lock() {
-            *saved = peaks.clone();
-        }
-        let _ = app.emit(
-            "clipdive://pipeline",
-            PipelineEventPayload::AcousticPeaks { run_id, peaks: peaks.clone() },
-        );
-
-        // Stage 4: Lightweight ONNX Speaker Diarizer (runs sequentially after Whisper unloads, <= 0.4 GB VRAM)
-        let stem = media
-            .audio_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("audio");
-        let transcript_json_path = session_cache_dir.join(format!("{}_transcript.json", stem));
-        let voiceprints_dir = resolve_voiceprints_dir(&library_root);
-        let _ = app.emit(
-            "clipdive://pipeline",
-            PipelineEventPayload::StageUpdate {
-                run_id,
-                stage: "speakers".into(),
-                progress: 0.0,
-                message: "Identifying streamer voiceprint vs. game audio...".to_string(),
-            },
-        );
-        let speaker_start = Instant::now();
-        let app_sb = app.clone();
-        let speaker_diarizer = SpeakerDiarizerRunner::new();
-        match speaker_diarizer.analyze(
-            &media.audio_path,
-            &transcript_json_path,
-            voiceprint_channel_id.as_deref(),
-            Some(&media.channel),
-            &voiceprints_dir,
-            None,
-            Some(&token),
-            move |msg| {
-                let _ = app_sb.emit(
-                    "clipdive://pipeline",
-                    PipelineEventPayload::StageUpdate {
-                        run_id,
-                        stage: "speakers".into(),
-                        progress: 0.0,
-                        message: msg,
-                    },
-                );
-            },
-        ) {
-            Ok(outcome) => {
-                if !outcome.segments.is_empty() {
-                    transcript_result.segments = outcome.segments;
-                }
-                AppLogger::info(format!(
-                    "Stage [Speaker Diarizer] tagged {}/{} streamer segments (provider: {}, onnx: {}).",
-                    outcome.streamer_segments,
-                    outcome.total_segments,
-                    outcome.provider,
-                    outcome.used_onnx
-                ));
-            }
-            Err(_) if token.is_cancelled() => {
-                finish_cancelled(&app, run_id, &token);
-                return;
-            }
-            Err(e) => {
-                AppLogger::warn(format!("Speaker diarizer skipped: {}", e));
-            }
-        }
 
         if app_state.current_run_id.load(Ordering::SeqCst) != run_id {
             return;
@@ -981,95 +920,48 @@ async fn start_transcription(
         if let Ok(mut d) = app_state.total_duration.lock() {
             *d = total_dur;
         }
-        let clip_segments = if app_state.ignore_other_language.load(Ordering::SeqCst) {
-            let filtered = split_and_filter_segments_by_language(
-                &transcript_result.segments,
-                &language_mode,
-                true,
-            );
-            if language_mode == "hinglish" {
-                convert_segments_to_hinglish(&filtered)
-            } else {
-                filtered
-            }
-        } else if language_mode == "hinglish" {
-            convert_segments_to_hinglish(&transcript_result.segments)
-        } else {
-            transcript_result.segments.clone()
-        };
-        AppLogger::info(format!("Speaker identification: {:.1}s", speaker_start.elapsed().as_secs_f64()));
-        // LLM-only transcript clip selection: analyzes transcription only (no audio peaks).
         let mut selection_error = None;
-        let mut generated_clips: Vec<ClipCandidate> = Vec::new();
-        let clip_evaluator = ClipEvaluatorRunner::new();
-        match clip_evaluator.select_clips(
-            &clip_segments,
-            total_dur,
-            &language_mode,
-            app_state.ignore_other_language.load(Ordering::SeqCst),
-            false,
-            false,
-            7,
-            &[],
-            &session_cache_dir,
-            Some(&token),
-            |pct, msg| {
-                let _ = app.emit(
-                    "clipdive://pipeline",
-                    PipelineEventPayload::StageUpdate {
-                        run_id,
-                        stage: (if msg.starts_with("Final editor review") { "review" } else { "highlights" }).into(),
-                        progress: pct,
-                        message: msg,
-                    },
-                );
+        let _ = app.emit(
+            "clipdive://pipeline",
+            PipelineEventPayload::TranscriptionDone {
+                run_id,
+                detected_language: transcript_result.detected_language.clone(),
+                segments: transcript_result.segments.clone(),
             },
-        ) {
-            Ok(outcome) => {
-                if !outcome.skipped {
-                    if outcome.clips.is_empty() {
-                        let msg = outcome.reason.clone().unwrap_or_else(|| {
-                            format!(
-                                "0 clips passed review across {} transcript window(s) ({}).",
-                                outcome.window_count, outcome.provider
-                            )
-                        });
-                        selection_error = Some(msg.clone());
-                        AppLogger::warn(format!(
-                            "Stage [Highlight Selector] returned 0 clip(s) across {} window(s) (provider: {}, {:.1}s): {}",
-                            outcome.window_count,
-                            outcome.provider,
-                            outcome.elapsed_secs,
-                            msg
-                        ));
-                    } else {
-                        AppLogger::info(format!(
-                            "Stage [Highlight Selector] picked {} clip(s) across {} transcript window(s) (provider: {}, {:.1}s).",
-                            outcome.clips.len(),
-                            outcome.window_count,
-                            outcome.provider,
-                            outcome.elapsed_secs
-                        ));
-                    }
-                    generated_clips = outcome.clips;
-                } else {
-                    selection_error = outcome.reason.clone();
-                    AppLogger::warn(format!(
-                        "Stage [Highlight Selector] skipped ({}). No auto clips generated — use AI Relook to retry.",
-                        outcome.reason.unwrap_or_else(|| "unavailable".to_string())
-                    ));
+        );
+        let mut peaks = Vec::new();
+        let mut generated_clips = Vec::new();
+        let mut peak_detection_secs = 0.0;
+        if !transcription_only {
+            let filtered = app_state.ignore_other_language.load(Ordering::SeqCst);
+            let segments = split_and_filter_segments_by_language(&transcript_result.segments, &language_mode, filtered);
+            match core::peaks::scan(&media.audio_path, total_dur, &segments, filtered, &[], Vec::new(), &token,
+                |clip| {
+                    let _ = app.emit("clipdive://pipeline", PipelineEventPayload::ClipFound {
+                        run_id, clip: clip.clone(),
+                    });
+                },
+                |progress, message| {
+                    let _ = app.emit("clipdive://pipeline", PipelineEventPayload::StageUpdate {
+                        run_id, stage: "highlights".into(), progress, message,
+                    });
+                },
+            ) {
+                Ok(scan) => {
+                    peaks = scan.peaks;
+                    generated_clips = scan.clips;
+                    peak_detection_secs = scan.elapsed_secs;
                 }
-            }
-            Err(err) => {
-                if !token.is_cancelled() {
-                    selection_error = Some(err.clone());
-                    AppLogger::warn(format!(
-                        "Stage [Highlight Selector] failed ({}). No auto clips generated — use AI Relook to retry.",
-                        err
-                    ));
+                Err(e) => {
+                    AppLogger::warn(format!("Peak scan: {e}"));
+                    selection_error = Some(e);
                 }
             }
         }
+        if token.is_cancelled() { finish_cancelled(&app, run_id, &token); return; }
+        if app_state.current_run_id.load(Ordering::SeqCst) != run_id { return; }
+        if let Ok(mut saved) = app_state.peaks.lock() { *saved = peaks.clone(); }
+        let _ = app.emit("clipdive://pipeline", PipelineEventPayload::AcousticPeaks { run_id, peaks: peaks.clone() });
         if let Ok(mut c) = app_state.clips.lock() {
             *c = generated_clips.clone();
         }
@@ -1126,7 +1018,7 @@ async fn start_transcription(
                 }
                 app_state
                     .media_server
-                    .set_active_file(Some(persistent_mp3.clone()));
+                    .relocate_active_file(&media.audio_path, persistent_mp3.clone());
                 Downloader::clean_session_cache(&session_cache_dir);
 
                 let thumb_url_now = app_state.media_server.thumbnail_url(&sid_str);
@@ -1166,14 +1058,6 @@ async fn start_transcription(
 
         app_state.is_processing.store(false, Ordering::SeqCst);
 
-        let _ = app.emit(
-            "clipdive://pipeline",
-            PipelineEventPayload::TranscriptionDone {
-                run_id,
-                detected_language: transcript_result.detected_language,
-                segments: transcript_result.segments,
-            },
-        );
         let _ = app.emit(
             "clipdive://pipeline",
             PipelineEventPayload::ClipsReady {
@@ -1226,6 +1110,14 @@ fn finish_error(app: &AppHandle, run_id: u64, error: String) {
             PipelineEventPayload::Error { run_id, error },
         );
     }
+}
+
+#[tauri::command]
+fn finish_discovery(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(token) = state.cancel_token.lock().map_err(|_| "Cannot access active scan")?.as_ref() {
+        token.finish_discovery.store(true, Ordering::Release);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1332,10 +1224,10 @@ async fn filter_session_language(
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct RerunClipEvaluatorResponse {
+pub struct PeakScanResponse {
     pub clips: Vec<ClipCandidate>,
     pub provider: String,
-    pub window_count: usize,
+    pub peaks: Vec<AudioPeak>,
     pub elapsed_secs: f64,
     pub selection_error: Option<String>,
 }
@@ -1347,23 +1239,22 @@ struct EvaluatorProgressPayload {
 }
 
 #[tauri::command]
-async fn rerun_clip_evaluator(
+async fn rescan_audio_peaks(
+    on_clip: tauri::ipc::Channel<ClipCandidate>,
     app: AppHandle,
     state: State<'_, AppState>,
     language: Option<String>,
     ignore_other_language: Option<bool>,
-) -> Result<RerunClipEvaluatorResponse, String> {
+) -> Result<PeakScanResponse, String> {
     if state.is_processing.load(Ordering::SeqCst) {
-        return Err("Wait for current processing to finish before running AI Relook.".to_string());
+        return Err("Wait for current processing to finish before running audio peak scan.".to_string());
     }
     let raw_segments = state
         .segments
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
-    if raw_segments.is_empty() {
-        return Err("No transcript loaded for this session.".to_string());
-    }
+
     let total_duration = state.total_duration.lock().map(|d| *d).unwrap_or(0.0);
     let stored_lang = state.selected_language.lock().ok().and_then(|g| g.clone());
     let lang_mode = normalize_language_mode(language.as_deref().or(stored_lang.as_deref()));
@@ -1372,7 +1263,7 @@ async fn rerun_clip_evaluator(
     state
         .ignore_other_language
         .store(ignore_other, Ordering::SeqCst);
-    let session_cache_dir = resolve_session_cache_dir();
+    let audio = state.audio_path.lock().ok().and_then(|a| a.clone()).ok_or("No audio loaded.")?;
     let session_id = state.current_session_id.lock().ok().and_then(|g| g.clone());
     let library_root = get_library_root(&state);
 
@@ -1385,30 +1276,9 @@ async fn rerun_clip_evaluator(
     let app_cb = app.clone();
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let clip_segments = if ignore_other {
-            let filtered = split_and_filter_segments_by_language(&raw_segments, &lang_mode, true);
-            if lang_mode == "hinglish" {
-                convert_segments_to_hinglish(&filtered)
-            } else {
-                filtered
-            }
-        } else if lang_mode == "hinglish" {
-            convert_segments_to_hinglish(&raw_segments)
-        } else {
-            raw_segments
-        };
-        let runner = ClipEvaluatorRunner::new();
-        runner.select_clips(
-            &clip_segments,
-            total_duration,
-            &lang_mode,
-            ignore_other,
-            false,
-            true,
-            7,
-            &[],
-            &session_cache_dir,
-            Some(&token_worker),
+        let clip_segments = split_and_filter_segments_by_language(&raw_segments, &lang_mode, ignore_other);
+        core::peaks::scan(&audio, total_duration, &clip_segments, ignore_other, &[], Vec::new(), &token_worker,
+            move |clip| { let _ = on_clip.send(clip.clone()); },
             move |pct, msg| {
                 let _ = app_cb.emit(
                     "clipdive://evaluator",
@@ -1421,7 +1291,7 @@ async fn rerun_clip_evaluator(
         )
     })
     .await
-    .map_err(|e| format!("AI Relook task failed: {}", e));
+    .map_err(|e| format!("audio peak scan task failed: {}", e));
 
     state.is_processing.store(false, Ordering::SeqCst);
     if let Ok(mut slot) = state.cancel_token.lock() {
@@ -1429,12 +1299,10 @@ async fn rerun_clip_evaluator(
     }
 
     let outcome = result??;
-    if outcome.skipped {
-        return Err(format!(
-            "Highlight selector skipped ({}).",
-            outcome.reason.unwrap_or_else(|| "unavailable".to_string())
-        ));
+    if outcome.clips.is_empty() && token.finish_discovery.load(Ordering::Acquire) {
+        return Err("Cancelled before any replacement clips were found.".into());
     }
+    if let Ok(mut markers) = state.peaks.lock() { *markers = outcome.peaks.clone(); }
 
     if let Ok(mut c) = state.clips.lock() {
         *c = outcome.clips.clone();
@@ -1443,40 +1311,15 @@ async fn rerun_clip_evaluator(
         *bc = outcome.clips.clone();
     }
     if let Some(sid) = session_id {
-        if let Err(e) = update_session_clips(&library_root, &sid, &outcome.clips) {
-            AppLogger::warn(format!("Could not persist AI Relook clips: {}", e));
+        if let Err(e) = update_session_clips(&library_root, &sid, &outcome.clips, Some(&outcome.peaks)) {
+            AppLogger::warn(format!("Could not persist audio peak scan clips: {}", e));
         }
     }
-    let selection_error = if outcome.clips.is_empty() {
-        let msg = outcome.reason.clone().unwrap_or_else(|| {
-            format!(
-                "0 clips passed review across {} transcript window(s) ({}).",
-                outcome.window_count, outcome.provider
-            )
-        });
-        AppLogger::warn(format!(
-            "AI Relook returned 0 clip(s) across {} window(s) (provider: {}, {:.1}s): {}",
-            outcome.window_count,
-            outcome.provider,
-            outcome.elapsed_secs,
-            msg
-        ));
-        Some(msg)
-    } else {
-        AppLogger::info(format!(
-            "AI Relook picked {} clip(s) across {} transcript window(s) (provider: {}, {:.1}s).",
-            outcome.clips.len(),
-            outcome.window_count,
-            outcome.provider,
-            outcome.elapsed_secs
-        ));
-        None
-    };
-
-    Ok(RerunClipEvaluatorResponse {
+    let selection_error = None;
+    Ok(PeakScanResponse {
         clips: outcome.clips,
         provider: outcome.provider,
-        window_count: outcome.window_count,
+        peaks: outcome.peaks,
         elapsed_secs: outcome.elapsed_secs,
         selection_error,
     })
@@ -1484,6 +1327,7 @@ async fn rerun_clip_evaluator(
 
 #[tauri::command]
 async fn find_more_clips(
+    on_clip: tauri::ipc::Channel<ClipCandidate>,
     app: AppHandle,
     state: State<'_, AppState>,
     language: Option<String>,
@@ -1498,9 +1342,7 @@ async fn find_more_clips(
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
-    if raw_segments.is_empty() {
-        return Err("No transcript loaded to analyze for more clips.".to_string());
-    }
+
     let ignore_other =
         ignore_other_language.unwrap_or_else(|| state.ignore_other_language.load(Ordering::SeqCst));
     state
@@ -1515,8 +1357,8 @@ async fn find_more_clips(
         .iter()
         .map(|c| (c.start_sec, c.end_sec))
         .collect();
-    let relook = exclude_ranges.is_empty();
-    let session_cache_dir = resolve_session_cache_dir();
+    let audio = state.audio_path.lock().ok().and_then(|a| a.clone()).ok_or("No audio loaded.")?;
+    let cached = state.peaks.lock().map(|v| v.clone()).unwrap_or_default();
     let session_id = state.current_session_id.lock().ok().and_then(|g| g.clone());
     let library_root = get_library_root(&state);
 
@@ -1529,30 +1371,9 @@ async fn find_more_clips(
     let app_cb = app.clone();
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let clip_segments = if ignore_other {
-            let filtered = split_and_filter_segments_by_language(&raw_segments, &lang_mode, true);
-            if lang_mode == "hinglish" {
-                convert_segments_to_hinglish(&filtered)
-            } else {
-                filtered
-            }
-        } else if lang_mode == "hinglish" {
-            convert_segments_to_hinglish(&raw_segments)
-        } else {
-            raw_segments
-        };
-        let runner = ClipEvaluatorRunner::new();
-        runner.select_clips(
-            &clip_segments,
-            total_duration,
-            &lang_mode,
-            ignore_other,
-            false,
-            relook,
-            7,
-            &exclude_ranges,
-            &session_cache_dir,
-            Some(&token_worker),
+        let clip_segments = split_and_filter_segments_by_language(&raw_segments, &lang_mode, ignore_other);
+        core::peaks::scan(&audio, total_duration, &clip_segments, ignore_other, &exclude_ranges, cached, &token_worker,
+            move |clip| { let _ = on_clip.send(clip.clone()); },
             move |pct, msg| {
                 let _ = app_cb.emit(
                     "clipdive://evaluator",
@@ -1565,7 +1386,7 @@ async fn find_more_clips(
         )
     })
     .await
-    .map_err(|e| format!("Failed to run LLM for more clips: {}", e));
+    .map_err(|e| format!("Failed to scan for more peaks: {}", e));
 
     state.is_processing.store(false, Ordering::SeqCst);
     if let Ok(mut slot) = state.cancel_token.lock() {
@@ -1573,13 +1394,11 @@ async fn find_more_clips(
     }
 
     let outcome = result??;
-    if outcome.skipped {
-        return Err(format!(
-            "Highlight selector skipped ({}).",
-            outcome.reason.unwrap_or_else(|| "unavailable".to_string())
-        ));
-    }
+    if let Ok(mut markers) = state.peaks.lock() { *markers = outcome.peaks.clone(); }
 
+    if outcome.clips.is_empty() && token.finish_discovery.load(Ordering::Acquire) {
+        return Err("Cancelled before any new clips were found.".into());
+    }
     let added = outcome.clips;
     let mut updated_all = existing_clips;
     for clip in &added {
@@ -1587,16 +1406,6 @@ async fn find_more_clips(
             updated_all.push(clip.clone());
         }
     }
-    updated_all.sort_by(|a, b| {
-        a.start_sec
-            .partial_cmp(&b.start_sec)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                a.end_sec
-                    .partial_cmp(&b.end_sec)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-    });
 
     if !added.is_empty() {
         if let Ok(mut c) = state.clips.lock() {
@@ -1604,33 +1413,16 @@ async fn find_more_clips(
         }
         if let Ok(mut bc) = state.base_clips.lock() {
             saved_clips.extend(added.iter().cloned());
-            saved_clips.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
             *bc = saved_clips.clone();
         }
         if let Some(sid) = session_id {
-            if let Err(e) = update_session_clips(&library_root, &sid, &saved_clips) {
+            if let Err(e) = update_session_clips(&library_root, &sid, &saved_clips, Some(&outcome.peaks)) {
                 AppLogger::warn(format!("Could not persist additional clips to library: {}", e));
             }
         }
-        AppLogger::info(format!(
-            "Find More Clips (LLM) discovered {} additional clip(s) (total: {}, provider: {}, {:.1}s).",
-            added.len(),
-            updated_all.len(),
-            outcome.provider,
-            outcome.elapsed_secs
-        ));
-    } else {
-        AppLogger::info(format!(
-            "Find More Clips (LLM) found 0 additional clip(s) across {} window(s) (relook: {}, provider: {}, {:.1}s): {}",
-            outcome.window_count,
-            relook,
-            outcome.provider,
-            outcome.elapsed_secs,
-            outcome.reason.unwrap_or_else(|| "no_additional_clips".to_string())
-        ));
     }
-
     Ok(FindMoreClipsResponse {
+        peaks: outcome.peaks,
         exhausted: added.is_empty(),
         added_clips: added,
         all_clips: updated_all,
@@ -1670,7 +1462,7 @@ fn delete_auto_clips(
         let session_id = state.current_session_id.lock().ok().and_then(|g| g.clone());
         let library_root = get_library_root(&state);
         if let Some(sid) = session_id {
-            if let Err(e) = update_session_clips(&library_root, &sid, &saved) {
+            if let Err(e) = update_session_clips(&library_root, &sid, &saved, None) {
                 AppLogger::warn(format!("Could not persist clip deletion to library: {}", e));
             }
         }
@@ -1693,6 +1485,8 @@ async fn reprocess_clips_audio(
     ignore_other_language: Option<bool>,
     run_id: Option<u64>,
 ) -> Result<u64, String> {
+    // Reprocess Audio is an explicit request from the Clips tab.
+    let transcription_only = false;
     if state.is_processing.load(Ordering::SeqCst) {
         return Err("Wait for the active transcription job to finish before reprocessing.".to_string());
     }
@@ -1723,7 +1517,6 @@ async fn reprocess_clips_audio(
 
     let library_root = get_library_root(&state);
     let session_id = state.current_session_id.lock().ok().and_then(|g| g.clone());
-    let existing_peaks = state.peaks.lock().map(|p| p.clone()).unwrap_or_default();
     let media_title = state
         .video_title
         .lock()
@@ -1785,7 +1578,7 @@ async fn reprocess_clips_audio(
                 "clipdive://pipeline",
                 PipelineEventPayload::StageUpdate {
                     run_id,
-                    stage: "analyzing_audio".to_string(),
+                    stage: "preparing".to_string(),
                     progress: 1.0,
                     message: "Finishing initial tool setup...".to_string(),
                 },
@@ -1799,23 +1592,24 @@ async fn reprocess_clips_audio(
         let total_start = Instant::now();
         let session_cache_dir = resolve_session_cache_dir();
         let _ = std::fs::create_dir_all(&session_cache_dir);
-        let audio_dsp = AudioDspAnalyzer::new();
         let whisper_runner = WhisperWorkerRunner::new();
 
         let app_state = app.state::<AppState>();
 
-        let prepared = audio_dsp.during_transcription(&audio_path, &token, existing_peaks, || {
-            whisper_runner.transcribe(
-                &audio_path,
-                &whisper_choice,
-                &language_mode,
-                app_state.ignore_other_language.load(Ordering::SeqCst),
-                &session_cache_dir,
-                &token,
-                whisper_events(app.clone(), run_id),
-            )
-        });
-        let (mut transcript_result, transcription_secs, peaks, peak_detection_secs) = match prepared {
+        if token.is_cancelled() {
+            finish_cancelled(&app, run_id, &token);
+            return;
+        }
+        let transcription_start = Instant::now();
+        let transcript_result = match whisper_runner.transcribe(
+            &audio_path,
+            &whisper_choice,
+            &language_mode,
+            app_state.ignore_other_language.load(Ordering::SeqCst),
+            &session_cache_dir,
+            &token,
+            whisper_events(app.clone(), run_id),
+        ) {
             Ok(tr) => tr,
             Err(_) if token.is_cancelled() => {
                 finish_cancelled(&app, run_id, &token);
@@ -1828,6 +1622,7 @@ async fn reprocess_clips_audio(
                 return;
             }
         };
+        let transcription_secs = transcription_start.elapsed().as_secs_f64();
 
         if app_state.current_run_id.load(Ordering::SeqCst) != run_id || token.is_cancelled() {
             if token.is_cancelled() {
@@ -1836,60 +1631,6 @@ async fn reprocess_clips_audio(
             return;
         }
 
-        if let Ok(mut saved) = app_state.peaks.lock() {
-            *saved = peaks.clone();
-        }
-        let _ = app.emit(
-            "clipdive://pipeline",
-            PipelineEventPayload::AcousticPeaks { run_id, peaks: peaks.clone() },
-        );
-
-        let stem = audio_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("audio");
-        let transcript_json_path = session_cache_dir.join(format!("{}_transcript.json", stem));
-        let voiceprints_dir = resolve_voiceprints_dir(&library_root);
-        let speaker_start = Instant::now();
-        let app_sb = app.clone();
-        let speaker_diarizer = SpeakerDiarizerRunner::new();
-        match speaker_diarizer.analyze(
-            &audio_path,
-            &transcript_json_path,
-            voiceprint_channel_id.as_deref(),
-            Some(&media_title),
-            &voiceprints_dir,
-            None,
-            Some(&token),
-            move |msg| {
-                let _ = app_sb.emit(
-                    "clipdive://pipeline",
-                    PipelineEventPayload::StageUpdate {
-                        run_id,
-                        stage: "speakers".into(),
-                        progress: 0.0,
-                        message: msg,
-                    },
-                );
-            },
-        ) {
-            Ok(outcome) => {
-                if !outcome.segments.is_empty() {
-                    transcript_result.segments = outcome.segments;
-                }
-                AppLogger::info(format!(
-                    "Speaker Diarizer tagged {}/{} streamer segments (provider: {}).",
-                    outcome.streamer_segments, outcome.total_segments, outcome.provider
-                ));
-            }
-            Err(_) if token.is_cancelled() => {
-                finish_cancelled(&app, run_id, &token);
-                return;
-            }
-            Err(e) => {
-                AppLogger::warn(format!("Speaker diarizer skipped during reprocess: {}", e));
-            }
-        }
 
         if app_state.current_run_id.load(Ordering::SeqCst) != run_id {
             return;
@@ -1905,95 +1646,48 @@ async fn reprocess_clips_audio(
         if let Ok(mut d) = app_state.total_duration.lock() {
             *d = total_dur;
         }
-        let clip_segments = if app_state.ignore_other_language.load(Ordering::SeqCst) {
-            let filtered = split_and_filter_segments_by_language(
-                &transcript_result.segments,
-                &language_mode,
-                true,
-            );
-            if language_mode == "hinglish" {
-                convert_segments_to_hinglish(&filtered)
-            } else {
-                filtered
-            }
-        } else if language_mode == "hinglish" {
-            convert_segments_to_hinglish(&transcript_result.segments)
-        } else {
-            transcript_result.segments.clone()
-        };
-        AppLogger::info(format!("Speaker identification: {:.1}s", speaker_start.elapsed().as_secs_f64()));
-        // LLM-only transcript clip selection: analyzes transcription only (no audio peaks).
         let mut selection_error = None;
-        let mut generated_clips: Vec<ClipCandidate> = Vec::new();
-        let clip_evaluator = ClipEvaluatorRunner::new();
-        match clip_evaluator.select_clips(
-            &clip_segments,
-            total_dur,
-            &language_mode,
-            app_state.ignore_other_language.load(Ordering::SeqCst),
-            false,
-            false,
-            7,
-            &[],
-            &session_cache_dir,
-            Some(&token),
-            |pct, msg| {
-                let _ = app.emit(
-                    "clipdive://pipeline",
-                    PipelineEventPayload::StageUpdate {
-                        run_id,
-                        stage: (if msg.starts_with("Final editor review") { "review" } else { "highlights" }).into(),
-                        progress: pct,
-                        message: msg,
-                    },
-                );
+        let _ = app.emit(
+            "clipdive://pipeline",
+            PipelineEventPayload::TranscriptionDone {
+                run_id,
+                detected_language: transcript_result.detected_language.clone(),
+                segments: transcript_result.segments.clone(),
             },
-        ) {
-            Ok(outcome) => {
-                if !outcome.skipped {
-                    if outcome.clips.is_empty() {
-                        let msg = outcome.reason.clone().unwrap_or_else(|| {
-                            format!(
-                                "0 clips passed review across {} transcript window(s) ({}).",
-                                outcome.window_count, outcome.provider
-                            )
-                        });
-                        selection_error = Some(msg.clone());
-                        AppLogger::warn(format!(
-                            "Stage [Highlight Selector] returned 0 clip(s) across {} window(s) (provider: {}, {:.1}s): {}",
-                            outcome.window_count,
-                            outcome.provider,
-                            outcome.elapsed_secs,
-                            msg
-                        ));
-                    } else {
-                        AppLogger::info(format!(
-                            "Stage [Highlight Selector] picked {} clip(s) across {} transcript window(s) (provider: {}, {:.1}s).",
-                            outcome.clips.len(),
-                            outcome.window_count,
-                            outcome.provider,
-                            outcome.elapsed_secs
-                        ));
-                    }
-                    generated_clips = outcome.clips;
-                } else {
-                    selection_error = outcome.reason.clone();
-                    AppLogger::warn(format!(
-                        "Stage [Highlight Selector] skipped ({}). No auto clips generated — use AI Relook to retry.",
-                        outcome.reason.unwrap_or_else(|| "unavailable".to_string())
-                    ));
+        );
+        let mut peaks = Vec::new();
+        let mut generated_clips = Vec::new();
+        let mut peak_detection_secs = 0.0;
+        if !transcription_only {
+            let filtered = app_state.ignore_other_language.load(Ordering::SeqCst);
+            let segments = split_and_filter_segments_by_language(&transcript_result.segments, &language_mode, filtered);
+            match core::peaks::scan(&audio_path, total_dur, &segments, filtered, &[], Vec::new(), &token,
+                |clip| {
+                    let _ = app.emit("clipdive://pipeline", PipelineEventPayload::ClipFound {
+                        run_id, clip: clip.clone(),
+                    });
+                },
+                |progress, message| {
+                    let _ = app.emit("clipdive://pipeline", PipelineEventPayload::StageUpdate {
+                        run_id, stage: "highlights".into(), progress, message,
+                    });
+                },
+            ) {
+                Ok(scan) => {
+                    peaks = scan.peaks;
+                    generated_clips = scan.clips;
+                    peak_detection_secs = scan.elapsed_secs;
                 }
-            }
-            Err(err) => {
-                if !token.is_cancelled() {
-                    selection_error = Some(err.clone());
-                    AppLogger::warn(format!(
-                        "Stage [Highlight Selector] failed ({}). No auto clips generated — use AI Relook to retry.",
-                        err
-                    ));
+                Err(e) => {
+                    AppLogger::warn(format!("Peak scan: {e}"));
+                    selection_error = Some(e);
                 }
             }
         }
+        if token.is_cancelled() { finish_cancelled(&app, run_id, &token); return; }
+        if app_state.current_run_id.load(Ordering::SeqCst) != run_id { return; }
+        if let Ok(mut saved) = app_state.peaks.lock() { *saved = peaks.clone(); }
+        let _ = app.emit("clipdive://pipeline", PipelineEventPayload::AcousticPeaks { run_id, peaks: peaks.clone() });
         if let Ok(mut c) = app_state.clips.lock() {
             *c = generated_clips.clone();
         }
@@ -2066,14 +1760,6 @@ async fn reprocess_clips_audio(
 
         app_state.is_processing.store(false, Ordering::SeqCst);
 
-        let _ = app.emit(
-            "clipdive://pipeline",
-            PipelineEventPayload::TranscriptionDone {
-                run_id,
-                detected_language: transcript_result.detected_language,
-                segments: transcript_result.segments,
-            },
-        );
         let _ = app.emit(
             "clipdive://pipeline",
             PipelineEventPayload::ClipsReady {
@@ -2706,7 +2392,7 @@ async fn export_clip(
     title: String,
 ) -> Result<Option<String>, String> {
     if state.is_processing.load(Ordering::SeqCst) {
-        return Err("Wait for transcription to finish so GPU VRAM is released before exporting.".to_string());
+        return Err("Wait for processing and clip discovery to finish before exporting.".to_string());
     }
     if !start_sec.is_finite() || !end_sec.is_finite() || end_sec <= start_sec + 0.5 {
         return Err("Clip end time must be greater than start time.".to_string());
@@ -3081,7 +2767,10 @@ fn verify_installed_identity() -> Result<(), String> {
     Ok(())
 }
 
-fn whisper_events(app_w: AppHandle, run_id: u64) -> impl FnMut(WorkerStreamEvent) + Send + 'static {
+fn whisper_events(
+    app_w: AppHandle,
+    run_id: u64,
+) -> impl FnMut(WorkerStreamEvent) + Send + 'static {
     let mut segment_ids = std::collections::HashSet::new();
     move |evt| match evt {
         WorkerStreamEvent::Status { progress, message } => {
@@ -3131,11 +2820,8 @@ fn whisper_events(app_w: AppHandle, run_id: u64) -> impl FnMut(WorkerStreamEvent
             if st.current_run_id.load(Ordering::SeqCst) != run_id {
                 return;
             }
-            if let Ok(mut segs) = st.segments.lock() {
-                if segment_ids.insert(segment.id) {
-                    segs.push(segment.clone());
-                }
-            }
+            if !segment_ids.insert(segment.id) { return; }
+            if let Ok(mut segs) = st.segments.lock() { segs.push(segment.clone()); }
             let _ = app_w.emit(
                 "clipdive://pipeline",
                 PipelineEventPayload::WhisperSegment {
@@ -3159,15 +2845,12 @@ pub fn worker_command() -> Option<Result<(), String>> {
         if mode == "--verify-identity" {
             return Some(verify_installed_identity());
         }
-        if mode != "--clipdive-gemma" && mode != "--prepare-runtime" {
+        if mode != "--prepare-runtime" {
             return None;
         }
         let resource_dir = std::env::current_exe().ok()?.parent()?.to_owned();
         let app_data = std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("com.clipdive.desktop"));
         init_runtime_paths(app_data.clone(), Some(resource_dir));
-        if mode == "--clipdive-gemma" {
-            return Some(core::clip_evaluator::run_gemma_worker());
-        }
         if let Err(err) = verify_installed_identity() { return Some(Err(err)); }
         init_bin_dir(app_data);
         core::job_object::init_app_job_object();
@@ -3229,8 +2912,9 @@ pub fn run() {
             pick_and_read_txt_file,
             start_transcription,
             stop_transcription,
+            finish_discovery,
             find_more_clips,
-            rerun_clip_evaluator,
+            rescan_audio_peaks,
             filter_session_language,
             delete_auto_clips,
             reprocess_clips_audio,

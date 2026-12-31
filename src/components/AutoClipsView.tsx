@@ -71,7 +71,7 @@ interface AutoClipsViewProps {
   onUpdateClipEdit: (clipId: string, patch: Partial<ClipTrimEdit>) => void;
   onToggleReviewedClip: (clipId: string) => void;
   onFindMoreClips: () => void;
-  onAiRelook: () => void;
+  onPeakScan: () => void;
   onReprocessAudio: () => void;
   onStopProcessing: () => void;
   onDeleteClips: (clipIds: string[]) => void;
@@ -130,7 +130,7 @@ export function AutoClipsView({
   onUpdateClipEdit,
   onToggleReviewedClip,
   onFindMoreClips,
-  onAiRelook,
+  onPeakScan,
   onReprocessAudio,
   onStopProcessing,
   onDeleteClips,
@@ -349,9 +349,9 @@ export function AutoClipsView({
             <Loader2 className="h-4 w-4 shrink-0 animate-spin text-white" />
             <span className="truncate text-xs font-semibold text-[#F5F5FA]">
               {relookingClips
-                ? "AI Relook (LLM Clip Selection)"
+                ? "Scanning Audio Peaks"
                 : findingMoreClips
-                  ? "Finding More Clips (LLM)"
+                  ? "Finding More Peaks"
                   : phaseLabel || "Reprocessing Audio"}
             </span>
           </div>
@@ -421,7 +421,7 @@ export function AutoClipsView({
           <div className="mt-4 w-full max-w-md rounded-2xl border border-white/[0.12] bg-white/[0.04] px-4 py-3 text-left">
             <p className="break-words text-[11px] leading-relaxed text-zinc-200">
               {clipSelectionNote ||
-                "The AI reviewed the transcript and found no qualifying clips worth sharing."}
+                "No more distinct audio peaks found."}
             </p>
           </div>
         );
@@ -443,30 +443,30 @@ export function AutoClipsView({
               <Loader2 className="h-8 w-8 animate-spin text-cyan-300" />
               <h3 className="mt-4 text-base font-semibold text-[#F5F5FA]">
                 {relookingClips
-                  ? "Selecting Auto Clips with Local LLM..."
+                  ? "Measuring Audio Peaks..."
                   : findingMoreClips
-                    ? "Scanning Script for Clips..."
-                    : "Analyzing Script & Key Moments..."}
+                    ? "Finding More Peaks..."
+                    : "Processing Audio..."}
               </h3>
               <p className="mt-1.5 max-w-md text-xs text-zinc-300">
                 {relookingClips || findingMoreClips
-                  ? "Scanning the loaded transcript window by window (text only, no audio) with Gemma 4 on GPU."
-                  : "Transcript flow, hooks, story arcs, and audio energy combine automatically once transcription completes."}
+                  ? "Comparing loud bursts with the audio around them."
+                  : "You can review and trim each peak after transcription."}
               </p>
             </>
-          ) : hasTranscript ? (
+          ) : hasAudioLoaded || hasTranscript ? (
             <>
               <Clapperboard className="h-8 w-8 text-indigo-300" />
               <h3 className="mt-3 text-base font-semibold text-[#F5F5FA]">No Clips Generated Yet</h3>
               <p className="mt-1.5 max-w-md text-xs text-zinc-300">
-                Run AI Relook so the local GPU LLM selects clips directly from the transcript, or pick your own in Custom Clips.
+                {hasAudioLoaded ? "Review loud moments by ear or choose timestamps in Custom Clips." : "Load the audio to scan for peaks, or pick timestamps in Custom Clips."}
               </p>
               {renderSelectionNotice()}
               <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
                 <button
                   type="button"
-                  disabled={relookingClips}
-                  onClick={onAiRelook}
+                  disabled={relookingClips || !hasAudioLoaded}
+                  onClick={onPeakScan}
                   className="inline-flex items-center gap-2 rounded-full border border-white/[0.12] bg-white/[0.05] px-5 py-2 text-xs font-semibold text-[#F5F5FA] transition-colors hover:bg-white/[0.1] disabled:opacity-50"
                 >
                   {relookingClips ? (
@@ -474,31 +474,7 @@ export function AutoClipsView({
                   ) : (
                     <Sparkles className="h-3.5 w-3.5 studio-accent-text" />
                   )}
-                  <span>{relookingClips ? "AI Relooking..." : "AI Relook"}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={findingMoreClips || relookingClips || clipsExhausted}
-                  onClick={onFindMoreClips}
-                  title={
-                    clipsExhausted
-                      ? "No more strong clip moments found in this video"
-                      : undefined
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.05] px-4 py-2 text-xs font-semibold text-[#F5F5FA] transition-colors hover:bg-white/[0.1] disabled:opacity-50"
-                >
-                  {findingMoreClips ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin studio-accent-text" />
-                  ) : (
-                    <PlusCircle className="h-3.5 w-3.5 studio-accent-text" />
-                  )}
-                  <span>
-                    {findingMoreClips
-                      ? "Scanning Script..."
-                      : clipsExhausted
-                        ? "No More Clips"
-                        : "Find Clips from Script"}
-                  </span>
+                  <span>{relookingClips ? "Scanning..." : "Scan Audio Peaks"}</span>
                 </button>
                 <button
                   type="button"
@@ -516,7 +492,7 @@ export function AutoClipsView({
               <Clapperboard className="h-8 w-8 text-indigo-300" />
               <h3 className="mt-3 text-base font-semibold text-[#F5F5FA]">No Auto-Clips Generated Yet</h3>
               <p className="mt-1.5 max-w-md text-xs text-zinc-300">
-                Transcribe a video or audio file to automatically detect script-driven clip candidates.
+                Transcribe a recording to find and review loud moments.
               </p>
               {clipSelectionError && renderSelectionNotice()}
               {hasAudioLoaded && (
@@ -541,9 +517,8 @@ export function AutoClipsView({
   return (
     <div className="flex flex-1 flex-col space-y-4">
       <div className={`mx-auto w-full max-w-[1720px] space-y-4 ${wideClearance}`}>
-        {renderProcessingBanner()}
 
-        {/* Single-Row Top Toolbar: Left Stats/Select | Right Reprocess/AI */}
+        {/* Single-Row Top Toolbar: Left Stats/Select | Right Reprocess/Peaks */}
         <div
           className={`flex w-full flex-nowrap items-center justify-between rounded-3xl glass-panel shadow-glass ${
             isCompactNav ? "gap-2 px-4 py-3" : "gap-3 px-6 py-4"
@@ -616,7 +591,7 @@ export function AutoClipsView({
           )}
         </div>
 
-        {/* Right Zone: Language + Reprocess Audio -> AI Relook -> Find More Clips */}
+        {/* Right Zone: Language + Reprocess Audio -> Scan Audio Peaks -> Find More Clips */}
         <div
           className={`flex shrink-0 flex-nowrap items-center ${
             isCompactNav ? "gap-1.5" : "gap-2.5"
@@ -626,9 +601,9 @@ export function AutoClipsView({
 
           <button
             type="button"
-            disabled={isProcessing || relookingClips || !hasTranscript}
-            onClick={onAiRelook}
-            title="Re-run the local GPU LLM (Gemma 4 E4B Q4_K_M via CUDA llama.cpp) on the transcript only to re-pick all auto clips"
+            disabled={isProcessing || relookingClips || !hasAudioLoaded}
+            onClick={onPeakScan}
+            title="Rescan the audio and replace the current suggestions with the strongest peaks"
             className={`inline-flex ${pillHeight} shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-white/[0.12] bg-white/[0.05] font-semibold text-[#F5F5FA] transition-colors hover:bg-white/[0.1] disabled:opacity-45 disabled:pointer-events-none ${
               isCompactNav ? "px-3 text-[13px]" : "px-4 text-sm"
             }`}
@@ -638,17 +613,17 @@ export function AutoClipsView({
             ) : (
               <Sparkles className="h-4 w-4 shrink-0 studio-accent-text" />
             )}
-            <span>{relookingClips ? "AI Relooking..." : "AI Relook"}</span>
+            <span>{relookingClips ? "Scanning..." : "Scan Audio Peaks"}</span>
           </button>
 
           <button
             type="button"
-            disabled={isProcessing || relookingClips || findingMoreClips || clipsExhausted || !hasTranscript}
+            disabled={isProcessing || relookingClips || findingMoreClips || clipsExhausted || !hasAudioLoaded}
             onClick={onFindMoreClips}
             title={
               clipsExhausted
-                ? "No more strong clip moments found in this video"
-                : "Run the local GPU LLM (Gemma 4 E4B) to find additional distinct moments not already selected"
+                ? "No more distinct peaks found"
+                : "Show the next strongest peaks outside existing clips"
             }
             className={`inline-flex ${pillHeight} shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-white/[0.12] bg-white/[0.05] font-semibold text-[#F5F5FA] transition-colors hover:bg-white/[0.1] disabled:opacity-45 disabled:pointer-events-none ${
               isCompactNav ? "px-3 text-[13px]" : "px-4 text-sm"
@@ -661,7 +636,7 @@ export function AutoClipsView({
             )}
             <span>
               {findingMoreClips
-                ? "Scanning Script..."
+                ? "Scanning Peaks..."
                 : clipsExhausted
                   ? "No More Clips"
                   : "Find More Clips"}
@@ -674,7 +649,7 @@ export function AutoClipsView({
         {clipsExhausted && (
           <div className="mx-auto flex max-w-2xl flex-wrap items-center justify-between gap-3 rounded-3xl glass-panel border border-white/[0.12] px-5 py-3.5 shadow-glass">
             <p className="text-xs text-zinc-200">
-              No more strong clip moments could be found in this video. Want to pick your own moments?
+              No more distinct audio peaks. Pick your own moments in Custom Clips.
             </p>
             <button
               type="button"

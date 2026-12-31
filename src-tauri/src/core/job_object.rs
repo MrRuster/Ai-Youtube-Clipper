@@ -1,7 +1,7 @@
 //! Windows Job Object singleton for automatic orphan-process cleanup.
 //!
 //! Assigning spawned child processes (`ffmpeg`, `ffprobe`, `yt-dlp`, `python`,
-//! `llama-server`) to a Job Object configured with
+//! audio workers) to a Job Object configured with
 //! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` ensures the Windows kernel terminates
 //! every assigned process (and its descendants) when the parent app exits or is
 //! killed — zero orphan helper processes.

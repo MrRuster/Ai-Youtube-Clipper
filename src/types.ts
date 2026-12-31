@@ -253,6 +253,7 @@ export interface ThumbnailReadyPayload {
 }
 
 export interface FindMoreClipsResponse {
+  peaks: AudioPeak[];
   added_clips: ClipCandidate[];
   all_clips: ClipCandidate[];
   exhausted: boolean;
@@ -349,6 +350,7 @@ export type PipelineEventPayload =
       speed: number;
     }
   | { kind: "transcription_done"; run_id: number; detected_language: string | null; segments: Segment[] }
+  | { kind: "clip_found"; run_id: number; clip: ClipCandidate }
   | { kind: "clips_ready"; run_id: number; selection_error?: string | null; clips: ClipCandidate[] }
   | {
       kind: "success";

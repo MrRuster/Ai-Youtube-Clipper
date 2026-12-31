@@ -1,6 +1,6 @@
 [package]
 name = "clipdive"
-version = "0.7.0"
+version = "0.8.0"
 description = "ClipDive - Local Desktop Clip & Caption Studio"
 authors = ["MRRUSTER"]
 license = "MIT"

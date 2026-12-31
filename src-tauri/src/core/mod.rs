@@ -2,7 +2,7 @@ pub mod bin_manager;
 pub mod downloader;
 pub mod audio_dsp;
 pub mod whisper_worker;
-pub mod clip_evaluator;
+pub mod peaks;
 pub mod job_object;
 pub mod gpu_budget;
 pub mod hw_profile;

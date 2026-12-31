@@ -195,7 +195,7 @@ pub fn resolve_resource_file_with(
     PathBuf::from(".").join(&rel)
 }
 
-fn resolve_resource_file(rel_parts: &[&str]) -> PathBuf {
+pub(super) fn resolve_resource_file(rel_parts: &[&str]) -> PathBuf {
     let res = get_resource_dir();
     let exe_parent = std::env::current_exe()
         .ok()
@@ -205,10 +205,6 @@ fn resolve_resource_file(rel_parts: &[&str]) -> PathBuf {
 
 pub fn resolve_worker_script() -> PathBuf {
     resolve_resource_file(&["workers", "transcribe_worker.py"])
-}
-
-pub fn resolve_peak_analyzer_script() -> PathBuf {
-    resolve_resource_file(&["workers", "peak_analyzer.py"])
 }
 
 pub fn resolve_speaker_diarizer_script() -> PathBuf {
@@ -624,9 +620,25 @@ impl WhisperWorkerRunner {
         let avail_vram_bytes = gpu_mem.map_or(0, |m| m.available());
         let hw = crate::core::hw_profile::detect(avail_vram_bytes);
         let available_mib = avail_vram_bytes / (1024 * 1024);
+        // Spend spare headroom on a larger batch within the same model instance.
+        // Hindi/Hinglish decode three beams per item, English only one. Keep the
+        // previous limits for deeper decoders and hosts with tighter budgets.
+        let light_decoder = matches!(model_choice.model_name(), "large-v3-turbo" | "small");
+        if (cfg!(windows) || hw.avail_ram_bytes > 0) && hw.avail_ram_bytes < super::hw_profile::RAM_RESERVE + (2 << 30) {
+            return Err("Whisper needs 4 GiB free to start, including 2 GiB reserved for Windows.".into());
+        }
+        let ample_ram = hw.avail_ram_bytes >= 6_000_000_000;
+        let prefetch = if ample_ram && hw.physical_cores >= 6 && device_arg == "cuda" { "2" } else { "1" };
         let batch_size = if device_arg == "cuda" {
             match available_mib {
-                // Cap batch_size at 8 to avoid 80+ concurrent beams and lockstep tail waits.
+                11000.. if ample_ram && light_decoder && lang_arg == "en" => "32",
+                11000.. if ample_ram && light_decoder => "24",
+                11000.. if ample_ram => "16",
+                8000.. if ample_ram && light_decoder && lang_arg == "en" => "24",
+                8000.. if ample_ram && light_decoder => "16",
+                8000.. if ample_ram => "12",
+                5800.. if light_decoder && lang_arg == "en" => "16",
+                5200.. if light_decoder => "12",
                 4600.. => "8",
                 3400.. => "4",
                 2600.. => "2",
@@ -637,6 +649,11 @@ impl WhisperWorkerRunner {
             "1"
         };
         if let Some(mem) = gpu_mem {
+            AppLogger::info(format!(
+                "Whisper hardware: {} physical/{} logical CPUs, {} MiB RAM free, {} MB total VRAM, {} MB device budget, prefetch={prefetch}",
+                hw.physical_cores, hw.logical_cores, hw.avail_ram_bytes >> 20,
+                mem.total / 1_000_000, mem.limit() / 1_000_000,
+            ));
             AppLogger::info(format!(
                 "Whisper start: model={}, batch_size={}, cpu_threads={}, available_gpu_budget={} MiB, used={} MiB, free={} MiB ({})",
                 model_choice.model_name(),
@@ -657,6 +674,9 @@ impl WhisperWorkerRunner {
             ));
         }
         let mut cmd = python_command();
+        cmd.env("CLIPDIVE_PREFETCH", prefetch);
+        cmd.env("CLIPDIVE_NATIVE_TRANSCRIPT", "1");
+        cmd.env("OMP_NUM_THREADS", hw.whisper_cpu_threads.to_string());
         cmd.env("CLIPDIVE_FILTER_LANGUAGE", if filter_language { "1" } else { "0" });
         cmd.env(
             "CLIPDIVE_WHISPER_CPU_THREADS",
@@ -703,8 +723,13 @@ impl WhisperWorkerRunner {
             .map_err(|e| format!("Failed to spawn Whisper worker process: {}. Is Python in PATH?", e))?;
         let _ = crate::core::job_object::assign_child_to_app_job(&child);
 
+        let watch = super::gpu_budget::Watch::start(&child, "Whisper", device_arg == "cuda");
+        if cfg!(windows) && watch.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Cannot monitor transcription memory usage.".into());
+        }
         cancel_token.set_child_pid(Some(child.id()));
-        let watch = if device_arg == "cuda" { super::gpu_budget::Watch::start(&child, "Whisper") } else { None };
 
         let stdout = child.stdout.take().ok_or_else(|| "Failed to capture worker stdout".to_string())?;
         let stderr_pipe = child.stderr.take();
@@ -756,13 +781,18 @@ impl WhisperWorkerRunner {
                         "status" => {
                             let msg = val["message"].as_str().unwrap_or("");
                             AppLogger::emit_cmd_line("WHISPER", "stdout", msg);
-                            if msg.starts_with("Startup CUDA check:") || msg.starts_with("Engine ready:") {
+                            if msg.starts_with("Startup CUDA check:") || msg.starts_with("Engine ready") {
                                 AppLogger::info(msg);
                             }
                             on_event(WorkerStreamEvent::Status {
                                 progress: max_progress_pct,
                                 message: msg.to_string(),
                             });
+                        }
+                        "diagnostics" => {
+                            if let Some(msg) = val["message"].as_str() {
+                                AppLogger::info(msg);
+                            }
                         }
                         "info" => {
                             detected_language = val["detected_language"].as_str().map(|s| s.to_string());
@@ -891,7 +921,7 @@ impl WhisperWorkerRunner {
         }
 
         if watch.as_ref().is_some_and(|guard| guard.exceeded()) {
-            return Err("Whisper reached the GPU memory budget. Free some GPU memory or choose a smaller model.".into());
+            return Err("Whisper reached a RAM or VRAM guard. Close other apps or choose a smaller model.".into());
         }
         if !status.success() {
             let details = stderr_text.trim();
@@ -984,7 +1014,8 @@ impl SpeakerDiarizerRunner {
         }
 
         let monitor_gpu = probe_gpu_status().vendor == GpuVendor::Nvidia;
-        if monitor_gpu && crate::core::clip_evaluator::available_gpu_budget() < 1_000_000_000 {
+        let budget = if monitor_gpu { super::gpu_budget::memory().map_or(0, |m| m.available()) } else { 0 };
+        if monitor_gpu && budget < 1_000_000_000 {
             return Err("Insufficient GPU headroom for speaker identification.".into());
         }
         let script = resolve_speaker_diarizer_script();
@@ -992,7 +1023,12 @@ impl SpeakerDiarizerRunner {
             return Err(format!("Speaker diarizer script not found at: {}", script.display()));
         }
 
+        let hw = super::hw_profile::detect(budget);
+        if (cfg!(windows) || hw.avail_ram_bytes > 0) && hw.avail_ram_bytes < super::hw_profile::RAM_RESERVE + (1 << 30) {
+            return Err("Skipping speaker identification to preserve free RAM.".into());
+        }
         let mut cmd = python_command();
+        cmd.env("CLIPDIVE_SPEAKER_THREADS", hw.whisper_cpu_threads.min(4).to_string());
         cmd.arg("-u")
             .arg(&script)
             .arg("--audio")
@@ -1034,13 +1070,15 @@ impl SpeakerDiarizerRunner {
             .spawn()
             .map_err(|e| format!("Failed to spawn speaker diarizer worker: {}", e))?;
         let _ = crate::core::job_object::assign_child_to_app_job(&child);
+        let _watch = super::gpu_budget::Watch::start(&child, "Speaker identification", monitor_gpu);
+        if cfg!(windows) && _watch.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Cannot monitor speaker identification memory usage.".into());
+        }
         if let Some(tok) = cancel_token {
             tok.set_child_pid(Some(child.id()));
         }
-
-        let _watch = if monitor_gpu {
-            super::gpu_budget::Watch::start(&child, "Speaker identification")
-        } else { None };
         let stdout = child.stdout.take().ok_or_else(|| "Failed to capture speaker diarizer stdout".to_string())?;
         let stderr_pipe = child.stderr.take();
         let stderr_handle = thread::spawn(move || {
@@ -1151,56 +1189,6 @@ impl SpeakerDiarizerRunner {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ClipEvaluatorOutcome {
-    pub clips: Vec<crate::models::ClipCandidate>,
-    pub provider: String,
-    pub window_count: usize,
-    pub elapsed_secs: f64,
-    pub skipped: bool,
-    pub reason: Option<String>,
-}
-
-pub struct ClipEvaluatorRunner;
-
-impl ClipEvaluatorRunner {
-    pub fn new() -> Self {
-        Self
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn select_clips<F>(
-        &self,
-        segments: &[Segment],
-        total_duration: f64,
-        language_mode: &str,
-        ignore_other_language: bool,
-        local_only: bool,
-        relook: bool,
-        min_score: u8,
-        exclude_ranges: &[(f64, f64)],
-        _session_cache_dir: &Path,
-        cancel_token: Option<&Arc<CancellationToken>>,
-        on_status: F,
-    ) -> Result<ClipEvaluatorOutcome, String>
-    where
-        F: FnMut(f32, String),
-    {
-        crate::core::clip_evaluator::run_clip_selector(
-            segments,
-            total_duration,
-            language_mode,
-            ignore_other_language,
-            local_only,
-            relook,
-            min_score,
-            exclude_ranges,
-            cancel_token,
-            on_status,
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1257,10 +1245,10 @@ mod tests {
         let res_direct = tmp.join("res_direct");
         let direct_workers = res_direct.join("workers");
         std::fs::create_dir_all(&direct_workers).unwrap();
-        let worker_direct = direct_workers.join("peak_analyzer.py");
+        let worker_direct = direct_workers.join("transcribe_worker.py");
         std::fs::write(&worker_direct, b"# peak").unwrap();
         assert_eq!(
-            resolve_resource_file_with(&["workers", "peak_analyzer.py"], Some(&res_direct), None),
+            resolve_resource_file_with(&["workers", "transcribe_worker.py"], Some(&res_direct), None),
             worker_direct
         );
 
